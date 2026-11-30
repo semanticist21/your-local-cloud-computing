@@ -39,6 +39,9 @@ struct Journal {
     runtime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     windows_job: Option<String>,
+    /// Host boot the attempt was accepted in; a different boot proves its process is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<String>,
 }
 struct Attempt {
     dir: PathBuf,
@@ -350,6 +353,11 @@ pub async fn run(
     }
 }
 
+/// Linux boot identity; other hosts keep the conservative unknown-after-restart rule.
+fn boot_id() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|id| id.trim().to_owned()).filter(|id| !id.is_empty())
+}
+
 async fn load_state(state: &Arc<State>) -> Result<()> {
     for entry in fs::read_dir(state.data.join("attempts"))? {
         let dir = entry?.path();
@@ -393,9 +401,15 @@ async fn load_state(state: &Arc<State>) -> Result<()> {
             journal.report.state.as_str(),
             "succeeded" | "failed" | "cancelled" | "unknown"
         ) {
-            // A process can outlive its worker. A PID is not enough proof to reattach or kill it safely.
-            journal.report.state = "unknown".into();
-            journal.report.error = Some("worker restarted before completion; inspect the original process before resubmitting".into());
+            if matches!((&journal.boot, boot_id()), (Some(then), Some(current)) if *then != current) {
+                // A host reboot ends every process; keeping the attempt unknown would hold its slot forever.
+                journal.report.state = "failed".into();
+                journal.report.error = Some("host rebooted before completion; the attempt did not finish".into());
+            } else {
+                // A process can outlive its worker. A PID is not enough proof to reattach or kill it safely.
+                journal.report.state = "unknown".into();
+                journal.report.error = Some("worker restarted before completion; inspect the original process before resubmitting".into());
+            }
             atomic_json(&path, &journal)?;
         }
         let (cancel, _) = watch::channel(false);
@@ -1015,7 +1029,7 @@ fn accept_reference(state: Arc<State>, job_id: String, attempt_id: String, hash:
         } else {
             let dir = state.data.join("attempts").join(&attempt_id);
             private_dir(&dir)?;
-            let journal = Journal { report: AttemptReport { job_id, attempt_id: attempt_id.clone(), state: "assigned".into(), exit_code: None, error: None, results: vec![] }, seq: 0, delivery: Some(hash), pid: None, container: None, runtime: None, windows_job: None };
+            let journal = Journal { report: AttemptReport { job_id, attempt_id: attempt_id.clone(), state: "assigned".into(), exit_code: None, error: None, results: vec![] }, seq: 0, delivery: Some(hash), pid: None, container: None, runtime: None, windows_job: None, boot: boot_id() };
             atomic_json(&dir.join("journal.json"), &journal)?;
             let (cancel, _) = watch::channel(false);
             let attempt = Arc::new(Attempt { dir, journal: Mutex::new(journal), cancel });
@@ -1099,6 +1113,7 @@ fn accept(state: Arc<State>, job: Job, environment: Option<Environment>) -> Resu
         runtime: None,
         windows_job: None,
         delivery: None,
+        boot: boot_id(),
     };
     atomic_json(&dir.join("journal.json"), &journal)?;
     atomic_json(&dir.join("job.json"), &job.spec)?;
@@ -1473,7 +1488,7 @@ async fn request_cancel(state: &Arc<State>, job_id: &str, attempt_id: &str) -> R
             // A cancel may overtake a streamed Run; persist the tombstone before acknowledging it.
             let dir = state.data.join("attempts").join(attempt_id);
             private_dir(&dir)?;
-            let journal = Journal { report: report.clone(), seq: 0, pid: None, container: None, runtime: None, windows_job: None, delivery: None };
+            let journal = Journal { report: report.clone(), seq: 0, pid: None, container: None, runtime: None, windows_job: None, delivery: None, boot: None };
             atomic_json(&dir.join("journal.json"), &journal)?;
             let (cancel, _) = watch::channel(false);
             attempts.insert(attempt_id.into(), Arc::new(Attempt { dir, journal: Mutex::new(journal), cancel }));
@@ -2721,6 +2736,7 @@ fn environment_logger(state: &State, environment: &Environment) -> Result<Arc<At
             runtime: None,
             windows_job: None,
             delivery: None,
+            boot: None,
         }),
     }))
 }
@@ -4074,6 +4090,7 @@ mod tests {
             runtime: None,
             windows_job: None,
             delivery: None,
+            boot: None,
         };
         atomic_json(&dir.join("journal.json"), &journal).unwrap();
         Arc::new(Attempt {
@@ -4301,6 +4318,20 @@ mod tests {
         assert!(metrics.disk_total > 0 && metrics.disk_used <= metrics.disk_total, "{metrics:?}");
         assert!((metrics.disk_percent - metrics.disk_used as f64 * 100.0 / metrics.disk_total as f64).abs() < 0.001);
         assert!(metrics.disk_percent > 0.0 && metrics.disk_percent <= 100.0, "{metrics:?}");
+    }
+    #[tokio::test]
+    async fn restart_after_host_reboot_fails_the_attempt_instead_of_holding_it_unknown() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = state_at(temp.path());
+        let rebooted = attempt_at(temp.path(), "rebooted");
+        rebooted.update(|journal| { journal.report.state = "running".into(); journal.boot = Some("previous-boot".into()); }).unwrap();
+        let same = attempt_at(temp.path(), "same");
+        same.update(|journal| { journal.report.state = "running".into(); journal.boot = boot_id(); }).unwrap();
+        load_state(&state).await.unwrap();
+        let attempts = state.attempts.lock().unwrap();
+        let expected = if boot_id().is_some() { "failed" } else { "unknown" };
+        assert_eq!(attempts["rebooted"].report().state, expected);
+        assert_eq!(attempts["same"].report().state, "unknown");
     }
     #[tokio::test]
     async fn restart_marks_unfinished_unknown_and_duplicate_does_not_run() {

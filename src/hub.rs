@@ -1035,6 +1035,10 @@ impl Store {
         let mut hosts = self.host_infos(at)?;
         let mut statuses = self.statuses()?;
         let worker_used = |id: &str, counts: &HashMap<String, usize>| counts.get(id).copied().unwrap_or_default();
+        // Preparation waits for the worker to drain, and an unknown attempt never drains: waiting for it
+        // would hold every job behind a pending environment until an operator resolves the attempt.
+        let unknown = self.unknown_job_counts()?;
+        let draining = |id: &str, counts: &HashMap<String, usize>| worker_used(id, counts) > unknown.get(id).copied().unwrap_or_default();
         let host_index = |id: &str, hosts: &[HostInfo]| hosts.iter().position(|h| h.config.workers.iter().any(|w| w == id)).expect("every worker has a host");
         // Explicit and previously queued preparations share the same host admission budget.
         let mut pending: Vec<_> = statuses.iter().filter(|s| s.state == "pending" && workers.iter().any(|w| w.id == s.worker_id)).cloned().collect();
@@ -1049,7 +1053,7 @@ impl Store {
             if !worker.online || worker.paused || worker.updating.is_some()
                 || self.sessions.get(&worker.id).is_none_or(|s| s.reconciling)
                 || !hosts[index].schedulable || hosts[index].available_slots == 0
-                || worker_used(&worker.id, &counts) > 0
+                || draining(&worker.id, &counts)
                 || statuses.iter().any(|s| s.worker_id == worker.id && matches!(s.state.as_str(), "preparing" | "unknown")) {
                 continue;
             }
@@ -1133,7 +1137,7 @@ impl Store {
                                 revision: environment.revision.clone(), state: "pending".into(), error: None,
                             };
                             self.save_status(&status)?;
-                            if used == 0 {
+                            if !draining(&worker.id, &counts) {
                                 self.dispatch_prepare(worker, &mut status, environment.clone())?;
                                 reserve_host(&mut hosts[index]);
                             }
@@ -4284,6 +4288,24 @@ mod tests {
         store.schedule().unwrap();
         assert_eq!(store.job(&second.id).unwrap().unwrap().state, "failed");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_unknown_attempt_does_not_hold_environment_preparation() {
+        let (_dir, mut store) = test_store();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        store.connect("one".into(), caps(), 2, vec![], vec![], String::new(), tx, &pool_principal(), false).unwrap();
+        let environment = Environment {
+            id: "python".into(), revision: "v1".into(), requirements: Requirements::default(),
+            setup: vec!["true".into()], verify: vec!["true".into()], image: None, env: BTreeMap::new(),
+        };
+        store.db.execute("INSERT INTO environments(id,data) VALUES(?1,?2)", params![environment.id, encode(&environment).unwrap()]).unwrap();
+        let lost = store.add_job(spec(), None).unwrap_or_else(|e| panic!("{}", e.1));
+        rx.try_recv().unwrap();
+        store.report("one", AttemptReport { job_id: lost.id.clone(), attempt_id: lost.attempt_id, state: "unknown".into(), exit_code: None, error: None, results: vec![] }).unwrap();
+        store.add_job(JobSpec { environment: Some(environment.id.clone()), ..spec() }, None).unwrap_or_else(|e| panic!("{}", e.1));
+        assert!(matches!(rx.try_recv().unwrap(), HubMessage::Prepare { .. }));
+        assert_eq!(store.job(&lost.id).unwrap().unwrap().state, "unknown");
     }
 
     #[test]

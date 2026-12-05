@@ -87,6 +87,16 @@ impl Store {
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+    /// Attempts no worker will ever finish on its own: they hold a slot until an operator resolves them.
+    pub(super) fn unknown_job_counts(&self) -> Result<HashMap<String, usize>> {
+        let mut statement = self.db.prepare(
+            "SELECT json_extract(data,'$.worker_id'), COUNT(*) FROM jobs
+             WHERE json_extract(data,'$.state')='unknown'
+             AND json_extract(data,'$.worker_id') IS NOT NULL GROUP BY json_extract(data,'$.worker_id')"
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
     pub(super) fn host_configs(&self) -> Result<Vec<(String, HostConfig)>> {
         let mut statement = self.db.prepare("SELECT id,data FROM hosts ORDER BY id")?;
         let rows =

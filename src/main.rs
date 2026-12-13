@@ -371,7 +371,16 @@ fn parse_max_jobs(value: &str) -> std::result::Result<usize, String> {
 }
 #[derive(Subcommand)]
 enum Jobs {
-    List,
+    /// List recent job summaries, newest first. Use show for a single manifest.
+    List {
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=50))]
+        limit: u32,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// Include full job manifests (32 MiB per page on current Hubs).
+        #[arg(long)]
+        full: bool,
+    },
     Show {
         id: String,
     },
@@ -584,6 +593,36 @@ async fn update_worker(client: &Client, worker: &WorkerInfo, version: &str, time
     result
 }
 
+async fn job_page(client: &Client, limit: u32, offset: usize) -> Result<ylcc::hub::JobList> {
+    client.get(&format!("/v1/jobs/summary?limit={limit}&offset={offset}")).await
+}
+
+async fn job_counts(client: &Client) -> Result<(usize, std::collections::HashMap<String, usize>)> {
+    let page = job_page(client, 1, 0).await?;
+    let counts = page.stats.context("Hub did not return job counts")?.states;
+    if counts.values().try_fold(0usize, |sum, n| sum.checked_add(*n)) != Some(page.total) {
+        bail!("incomplete Hub job counts")
+    }
+    Ok((page.total, counts))
+}
+
+async fn cleanup_history(client: &Client) -> Result<Vec<ylcc::hub::JobSummary>> {
+    let mut jobs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total = None;
+    loop {
+        let page = job_page(client, 50, jobs.len()).await?;
+        if *total.get_or_insert(page.total) != page.total
+            || page.jobs.len() != page.total.saturating_sub(jobs.len()).min(50)
+            || page.jobs.iter().any(|job| !seen.insert(job.id.clone()))
+        {
+            bail!("job history changed during cleanup; retry")
+        }
+        jobs.extend(page.jobs);
+        if jobs.len() == page.total { return Ok(jobs); }
+    }
+}
+
 async fn update_release(
     version: Option<String>,
     latest: bool,
@@ -602,18 +641,12 @@ async fn update_release(
             }
             if apply && !force {
                 if let Ok(client) = Client::new(&hub, &token) {
-                    let active: Vec<String> = match client.get::<Vec<Job>>("/v1/jobs").await {
-                        Ok(jobs) => jobs
-                            .into_iter()
-                            .filter(|job| !job_is_terminal(&job.state))
-                            .map(|job| job.id)
-                            .collect(),
-                        Err(error) => {
-                            bail!("cannot verify active jobs before replacing the binary: {error:#}; drain jobs or pass --force")
-                        }
-                    };
-                    if !active.is_empty() {
-                        bail!("active jobs remain ({}); pause/finish them or pass --force", active.join(", "))
+                    let (_, counts) = job_counts(&client).await
+                        .context("cannot verify active jobs before replacing the binary; drain jobs or pass --force")?;
+                    let active: usize = counts.iter().filter(|(state, _)| !job_is_terminal(state))
+                        .map(|(_, count)| *count).sum();
+                    if active > 0 {
+                        bail!("{active} active jobs remain; pause/finish them or pass --force")
                     }
                 } else {
                     bail!("cannot verify active jobs before replacing the binary; configure the Hub and token or pass --force")
@@ -1354,7 +1387,18 @@ async fn execute() -> Result<()> {
         Commands::Jobs { command } => {
             let c = Client::new(&hub, &token)?;
             match command {
-                Jobs::List => print(&c.get::<Vec<Job>>("/v1/jobs").await?),
+                Jobs::List { limit, offset, full } => {
+                    if full {
+                        print(&c.get::<Vec<Job>>(&format!("/v1/jobs?limit={limit}&offset={offset}")).await?)
+                    } else {
+                        let page = job_page(&c, limit, offset).await?;
+                        let next = offset.saturating_add(page.jobs.len());
+                        if next < page.total {
+                            eprintln!("{} jobs total; next page: ylcc jobs list --offset {next}", page.total);
+                        }
+                        print(&page.jobs)
+                    }
+                }
                 Jobs::Show { id } => print(&c.job(&id).await?),
                 Jobs::Logs { id, follow: false } => {
                     ylcc::client::segment(&id)?;
@@ -1501,7 +1545,7 @@ async fn execute() -> Result<()> {
         Commands::Status => {
             let client = Client::new(&hub, &token)?;
             let workers = client.get::<Vec<WorkerInfo>>("/v1/workers").await.unwrap_or_default();
-            let jobs = client.get::<Vec<Job>>("/v1/jobs").await.unwrap_or_default();
+            let (total, counts) = job_counts(&client).await?;
             let health = client.get::<serde_json::Value>("/health").await.ok();
             print(&serde_json::json!({
                 "hub": hub,
@@ -1511,13 +1555,13 @@ async fn execute() -> Result<()> {
                     "workers": workers.len(),
                     "online_workers": workers.iter().filter(|w| !stale_last_seen(w.last_seen)).count(),
                     "workers_with_unknown_heartbeat": workers.iter().filter(|w| stale_last_seen(w.last_seen)).count(),
-                    "total_jobs": jobs.len(),
-                    "queued": jobs.iter().filter(|j| j.state == "queued").count(),
-                    "assigned": jobs.iter().filter(|j| j.state == "assigned").count(),
-                    "waiting": jobs.iter().filter(|j| j.state == "waiting").count(),
-                    "running": jobs.iter().filter(|j| j.state == "running").count(),
-                    "succeeded": jobs.iter().filter(|j| j.state == "succeeded").count(),
-                    "failed": jobs.iter().filter(|j| j.state == "failed").count(),
+                    "total_jobs": total,
+                    "queued": counts.get("queued").copied().unwrap_or(0),
+                    "assigned": counts.get("assigned").copied().unwrap_or(0),
+                    "waiting": counts.get("waiting").copied().unwrap_or(0),
+                    "running": counts.get("running").copied().unwrap_or(0),
+                    "succeeded": counts.get("succeeded").copied().unwrap_or(0),
+                    "failed": counts.get("failed").copied().unwrap_or(0),
                 }
             }))?;
             Ok(())
@@ -1594,27 +1638,13 @@ async fn execute() -> Result<()> {
                 .checked_sub(Duration::from_secs(retention_seconds))
                 .context("invalid retention period")?;
             let client = Client::new(&hub, &token).context("failed to connect to the Hub, active jobs cannot be enumerated")?;
-            // Page the Hub response so one large history cannot exceed the response limit.
-            let mut all_jobs: Vec<Job> = Vec::new();
-            let mut offset = 0usize;
-            loop {
-                let page: Vec<Job> = client
-                    .get(&format!("/v1/jobs?limit=500&offset={}", offset))
-                    .await
-                    .context("failed to query Hub jobs for cleanup")?;
-                let count = page.len();
-                all_jobs.extend(page);
-                if count < 500 {
-                    break;
-                }
-                offset += count;
-            }
+            let all_jobs = cleanup_history(&client).await.context("failed to query Hub jobs for cleanup")?;
             let active_job_ids: std::collections::BTreeSet<String> = all_jobs
                 .iter()
                 .filter(|job| !job_is_terminal(&job.state))
                 .map(|job| job.id.clone())
                 .collect();
-            let finished_jobs: Vec<&Job> = all_jobs.iter().filter(|job| job_is_terminal(&job.state)).collect();
+            let finished_jobs: Vec<_> = all_jobs.iter().filter(|job| job_is_terminal(&job.state)).collect();
             let finished_job_ids: std::collections::BTreeSet<&str> = finished_jobs.iter().map(|job| job.id.as_str()).collect();
             let mut skipped_active = Vec::new();
             let mut job_ids_to_delete: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -1634,13 +1664,14 @@ async fn execute() -> Result<()> {
                 candidates.sort_by_key(|job| job.created_at);
                 let mut estimated_total: u64 = candidates
                     .iter()
-                    .map(|job| serde_json::to_vec(job).map(|b| b.len() as u64).unwrap_or(0))
-                    .sum();
+                    .map(|job| job.stored_bytes)
+                    .sum::<Option<u64>>()
+                    .context("update the Hub to use --max-total-mb with job metadata")?;
                 for job in candidates {
                     if estimated_total <= max_bytes {
                         break;
                     }
-                    let size = serde_json::to_vec(job).map(|b| b.len() as u64).unwrap_or(0);
+                    let size = job.stored_bytes.context("missing stored job size")?;
                     job_ids_to_delete.insert(job.id.clone());
                     estimated_total = estimated_total.saturating_sub(size);
                 }

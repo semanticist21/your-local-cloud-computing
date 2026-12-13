@@ -4,7 +4,7 @@ use crate::model::*;
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     Extension,
     extract::{
         DefaultBodyLimit, Path, Query, State, WebSocketUpgrade,
@@ -28,7 +28,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncWriteExt, sync::mpsc};
+use tokio::{io::AsyncWriteExt, sync::{mpsc, OwnedSemaphorePermit, Semaphore}};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -95,6 +95,7 @@ struct SubmissionReceipt {
 /// Worker-caused audit events (connect, rejected) allowed per token per hour.
 const WORKER_AUDIT_PER_HOUR: u32 = 20;
 struct Store {
+    history_slots: Arc<Semaphore>,
     limits: TransferLimits,
     db: Connection,
     blobs: PathBuf,
@@ -212,6 +213,7 @@ impl Store {
         let mut store = Self {
             limits,
             db,
+            history_slots: Arc::new(Semaphore::new(2)),
             blobs: data.join("blobs"),
             token,
             sessions: HashMap::new(),
@@ -291,28 +293,43 @@ impl Store {
         let rows = statement.query_map([worker], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-    fn jobs(&self, limit: Option<usize>, offset: Option<usize>) -> Result<Vec<Job>> {
-        match (limit, offset) {
-            (Some(limit), Some(offset)) => {
-                let mut statement = self
-                    .db
-                    .prepare("SELECT data FROM jobs ORDER BY rowid DESC LIMIT ?1 OFFSET ?2")?;
-                let rows = statement.query_map(params![limit as i64, offset as i64], |row| {
-                    row.get::<_, String>(0)
-                })?;
-                rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
-            }
-            (Some(limit), None) => {
-                let mut statement = self
-                    .db
-                    .prepare("SELECT data FROM jobs ORDER BY rowid DESC LIMIT ?1")?;
-                let rows = statement.query_map(params![limit as i64], |row| {
-                    row.get::<_, String>(0)
-                })?;
-                rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
-            }
-            _ => self.rows("SELECT data FROM jobs ORDER BY rowid"),
+    // 구형 클라이언트는 전체 목록을 업데이트와 정리 판단에 쓴다. 절대 일부만 반환하지 않는다.
+    fn history_bytes(&self, query: JobsQuery, budget: usize) -> ApiResult<Vec<u8>> {
+        let (order, limit, offset) = match query.limit {
+            Some(limit @ 1..=500) if query.offset.unwrap_or(0) <= i64::MAX as usize =>
+                ("DESC", limit, query.offset.unwrap_or(0)),
+            Some(_) => return Err(invalid("limit must be 1..500 and offset must fit a signed 64-bit integer")),
+            None if query.offset.is_none() => ("ASC", 501, 0),
+            None => return Err(invalid("offset requires limit")),
+        };
+        let too_large = || invalid("full job history exceeds 500 jobs or 32 MiB; use /v1/jobs/summary, smaller pages or jobs show ID");
+        // 크기를 먼저 조회해 거대한 매니페스트를 역직렬화하거나 복제하지 않는다.
+        let mut sizes = self.db.prepare(&format!(
+            "SELECT rowid, octet_length(data) FROM jobs ORDER BY rowid {order} LIMIT ?1 OFFSET ?2"
+        )).map_err(anyhow::Error::from)?;
+        let rows = sizes.query_map(params![limit, offset], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?))
+        }).map_err(anyhow::Error::from)?;
+        let mut ids = Vec::new();
+        let mut size = 2usize;
+        for row in rows {
+            let (id, bytes) = row.map_err(anyhow::Error::from)?;
+            size = size.saturating_add(bytes).saturating_add(usize::from(!ids.is_empty()));
+            if ids.len() == 500 || size > budget { return Err(too_large()); }
+            ids.push(id);
         }
+        let mut select = self.db.prepare("SELECT data FROM jobs WHERE rowid=?1").map_err(anyhow::Error::from)?;
+        let mut json = Vec::with_capacity(size);
+        json.push(b'[');
+        for id in ids {
+            if json.len() > 1 { json.push(b','); }
+            select.query_row([id], |row| {
+                json.extend_from_slice(row.get_ref(0)?.as_str()?.as_bytes());
+                Ok(())
+            }).map_err(anyhow::Error::from)?;
+        }
+        json.push(b']');
+        Ok(json)
     }
     fn job_summaries(&self, query: &JobListQuery) -> Result<JobList> {
         let limit = query.limit.unwrap_or(50);
@@ -346,7 +363,7 @@ impl Store {
         };
         let mut statement = self.db.prepare(&format!("SELECT json_object(
             'id',id,'state',json_extract(data,'$.state'),
-            'command',COALESCE(substr({command},1,241),''),
+            'stored_bytes',octet_length(data),'command',COALESCE(substr({command},1,241),''),
             'environment',json_extract(data,'$.spec.environment'),
             'worker_id',json_extract(data,'$.worker_id'),
             'created_at',json_extract(data,'$.created_at'),'updated_at',json_extract(data,'$.updated_at'),
@@ -2143,32 +2160,34 @@ async fn set_priority(
     Ok(Json(job))
 }
 #[derive(Serialize, Deserialize)]
-struct JobSummary {
-    id: String,
-    state: String,
+pub struct JobSummary {
+    pub id: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stored_bytes: Option<u64>,
     command: String,
     environment: Option<String>,
     worker_id: Option<String>,
-    created_at: u64,
-    updated_at: u64,
+    pub created_at: u64,
+    pub updated_at: u64,
     submitted_by: Option<String>,
     wait_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wait_reason_code: Option<String>,
 }
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct WorkerJobCounts { total: usize, active: usize }
-#[derive(Default, Serialize)]
-struct JobStats {
-    states: HashMap<String, usize>,
+#[derive(Default, Serialize, Deserialize)]
+pub struct JobStats {
+    pub states: HashMap<String, usize>,
     workers: HashMap<String, WorkerJobCounts>,
 }
-#[derive(Serialize)]
-struct JobList {
-    jobs: Vec<JobSummary>,
-    total: usize,
+#[derive(Serialize, Deserialize)]
+pub struct JobList {
+    pub jobs: Vec<JobSummary>,
+    pub total: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    stats: Option<JobStats>,
+    pub stats: Option<JobStats>,
 }
 #[derive(Deserialize, Default)]
 struct JobListQuery {
@@ -2190,11 +2209,24 @@ struct JobsQuery {
     offset: Option<usize>,
 }
 
+// 느린 연결에서도 응답의 마지막 참조가 사라져야 다음 목록을 할당할 수 있다.
+struct HistoryBody {
+    json: Vec<u8>,
+    _slot: OwnedSemaphorePermit,
+}
+impl AsRef<[u8]> for HistoryBody {
+    fn as_ref(&self) -> &[u8] { &self.json }
+}
 async fn jobs(
     State(state): State<Shared>,
     Query(query): Query<JobsQuery>,
-) -> ApiResult<Json<Vec<Job>>> {
-    Ok(Json(lock(&state)?.jobs(query.limit, query.offset)?))
+) -> ApiResult<Response> {
+    let store = lock(&state)?;
+    let slot = store.history_slots.clone().try_acquire_owned()
+        .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "full job history busy; use /v1/jobs/summary".into()))?;
+    let json = store.history_bytes(query, 32 * 1024 * 1024)?;
+    let bytes = Bytes::from_owner(HistoryBody { json, _slot: slot });
+    Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 async fn job(State(state): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Job>> {
     Ok(Json(lock(&state)?.job(&id)?.ok_or_else(|| missing("job"))?))
@@ -2785,7 +2817,7 @@ mod tests {
         assert!(client.hub_capabilities().await.unwrap().contains(&IDEMPOTENT_SUBMIT.to_string()));
         let job = client.submit_job(&spec(), true).await.unwrap();
         assert!(dropped.load(Ordering::SeqCst));
-        assert_eq!(state.lock().unwrap().jobs(None, None).unwrap().len(), 1);
+        assert_eq!(state.lock().unwrap().rows::<Job>("SELECT data FROM jobs ORDER BY rowid").unwrap().len(), 1);
         assert!(state.lock().unwrap().job(&job.id).unwrap().is_some());
 
         let key = Uuid::new_v4().to_string();
@@ -2797,7 +2829,7 @@ mod tests {
         assert_eq!(first.id, second.id);
         assert_eq!(first.attempt_id, second.attempt_id);
         assert_ne!(job.id, second.id);
-        assert_eq!(state.lock().unwrap().jobs(None, None).unwrap().len(), 2);
+        assert_eq!(state.lock().unwrap().rows::<Job>("SELECT data FROM jobs ORDER BY rowid").unwrap().len(), 2);
         server.abort();
     }
 
@@ -2828,7 +2860,7 @@ mod tests {
         assert_eq!(store.submit_job(spec(), &actor, Some(key)).unwrap().spec.priority, 5);
         store.delete_job(&job.id).unwrap();
         assert_eq!(store.submit_job(spec(), &actor, Some(key)).unwrap_err().0, StatusCode::GONE);
-        assert_eq!(store.jobs(None, None).unwrap().len(), 1);
+        assert_eq!(store.rows::<Job>("SELECT data FROM jobs ORDER BY rowid").unwrap().len(), 1);
 
         store.db.execute("UPDATE job_submissions SET expires_at=0 WHERE actor=?1", [audit_key(&actor)]).unwrap();
         assert_ne!(store.submit_job(spec(), &actor, Some(key)).unwrap().id, job.id);
@@ -2884,7 +2916,7 @@ mod tests {
         assert_eq!(store.worker_attempts("one").unwrap(), attempts);
         assert!(store.worker_attempts("other").unwrap().is_empty());
         assert_eq!(store.host_job_counts().unwrap()["one"], attempts.len());
-        assert_eq!(store.jobs(None, None).unwrap().into_iter().map(|j| j.id).collect::<Vec<_>>(), history);
+        assert_eq!(store.rows::<Job>("SELECT data FROM jobs ORDER BY rowid").unwrap().into_iter().map(|j| j.id).collect::<Vec<_>>(), history);
     }
     #[test]
     fn scheduling_and_reconciliation_do_not_decode_terminal_manifests() {
@@ -2896,7 +2928,7 @@ mod tests {
             store.db.execute("INSERT INTO jobs(id,data) VALUES(?1,?2)", params![state, data]).unwrap();
             history.push(data);
         }
-        assert!(store.jobs(None, None).is_err());
+        assert!(store.rows::<Job>("SELECT data FROM jobs ORDER BY rowid").is_err());
         store.schedule().unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
         let session = store.connect("one".into(), caps(), 1, vec![], vec![], String::new(), tx, &pool_principal(), true).unwrap();
@@ -3374,6 +3406,7 @@ mod tests {
         assert_eq!(first.total, 123);
         assert_eq!(first.jobs.len(), 50);
         assert_eq!(first.jobs[0].id, ids[122]);
+        assert_eq!(first.jobs[0].stored_bytes, Some(encode(&full).unwrap().len() as u64));
         assert!(first.jobs[0].command.ends_with('…'));
         assert_eq!(first.jobs[0].command.chars().count(), 241);
         let stats = first.stats.as_ref().unwrap();
@@ -3399,6 +3432,52 @@ mod tests {
         assert_eq!(store.job(&ids[122]).unwrap().unwrap().spec.env["PRIVATE"], full.spec.env["PRIVATE"]);
         let plan: String = store.db.query_row("EXPLAIN QUERY PLAN SELECT json_extract(data,'$.state'),json_extract(data,'$.worker_id'),COUNT(*) FROM jobs GROUP BY 1,2", [], |row| row.get(3)).unwrap();
         assert!(plan.contains("jobs_state_worker"), "{plan}");
+    }
+
+    #[test]
+    fn history_preserves_order_and_refuses_partial_or_oversized_results() {
+        let (_dir, mut store) = test_store();
+        let (_session, _rx) = worker(&mut store, "one");
+        let a = store.add_job(spec(), None).unwrap();
+        let b = store.add_job(spec(), None).unwrap();
+        let query = |limit, offset| JobsQuery { limit, offset };
+        let json = store.history_bytes(query(None, None), usize::MAX).unwrap();
+        let all: Vec<Job> = serde_json::from_slice(&json).unwrap();
+        assert_eq!((&all[0].id, &all[1].id), (&a.id, &b.id));
+        assert!(store.history_bytes(query(None, None), json.len() - 1).is_err());
+        assert_eq!(store.history_bytes(query(None, None), json.len()).unwrap(), json);
+        for (limit, offset) in [(None, Some(1)), (Some(0), None), (Some(501), None),
+                                (Some(usize::MAX), None), (Some(1), Some(usize::MAX))] {
+            assert!(store.history_bytes(query(limit, offset), 4096).is_err());
+        }
+        for (offset, expected) in [(0, b.id), (1, a.id)] {
+            let bytes = store.history_bytes(query(Some(1), Some(offset)), 4096).unwrap();
+            let page: Vec<Job> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(page[0].id, expected);
+        }
+        store.db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<499)
+            INSERT INTO jobs(id,data) SELECT i, '{}' FROM n", []).unwrap();
+        assert!(store.history_bytes(query(None, None), usize::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn full_history_capacity_returns_after_the_last_response_reference() {
+        let (_dir, mut store) = test_store();
+        let (_session, _rx) = worker(&mut store, "one");
+        store.add_job(spec(), None).unwrap();
+        let state = Arc::new(Mutex::new(store));
+        let get = || jobs(State(state.clone()), Query(JobsQuery { limit: None, offset: None }));
+        let first = get().await.unwrap();
+        assert_eq!(first.headers()[header::CONTENT_TYPE], "application/json");
+        let body = axum::body::to_bytes(first.into_body(), 8192).await.unwrap();
+        let held = body.clone();
+        drop(body);
+        let second = get().await.unwrap();
+        assert_eq!(get().await.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+        drop(held);
+        assert!(get().await.is_ok());
+        drop(second);
+        assert_eq!(state.lock().unwrap().history_slots.available_permits(), 2);
     }
 
     #[tokio::test]
@@ -3907,7 +3986,7 @@ mod tests {
             store.set_priority("missing", 0).unwrap_err().0,
             StatusCode::NOT_FOUND
         );
-        let original_order: Vec<_> = store.jobs(None, None).unwrap().into_iter().map(|j| j.id).collect();
+        let original_order: Vec<_> = store.rows::<Job>("SELECT data FROM jobs ORDER BY rowid").unwrap().into_iter().map(|j| j.id).collect();
         assert_eq!(
             original_order,
             [

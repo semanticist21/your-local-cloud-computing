@@ -584,6 +584,12 @@ def main():
             refused_env = cli("run", "--no-input", *common, "--env", "FOO=1", "--", *noop, ok=False)
             assert "FOO is not allowed" in refused_env.stderr, refused_env.stderr
             stop(strict)
+            recent, _ = cli("jobs", "list", "--limit", "1")
+            previous, _ = cli("jobs", "list", "--limit", "1", "--offset", "1", "--full")
+            assert len(recent) == len(previous) == 1 and recent[0]["id"] != previous[0]["id"]
+            assert "spec" not in recent[0] and recent[0]["stored_bytes"] > 0 and "spec" in previous[0]
+            status, _ = cli("status")
+            assert status["summary"]["total_jobs"] >= 2 and status["summary"]["succeeded"] > 0
             # Local cleanup preserves shared history, even with an admin token.
             old_result = base / "results" / submitted["id"]
             old_result.mkdir(exist_ok=True)

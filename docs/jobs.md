@@ -2,6 +2,11 @@ English | [한국어](ko/jobs.md)
 
 # Running jobs
 
+## Job history
+
+`ylcc jobs list` shows the newest 50 summaries. Page with `--limit 10 --offset 10`. Use `--full` for manifests or `ylcc jobs show ID` for one job.
+Upgrade CLIs first. On large older pools, check the dashboard for queued, active or unknown jobs and drain the pool. Use the [new release installer](install.md#updating-an-existing-installation) directly because the old CLI's `update --apply` fetches the entire history. A Hub from v0.5.25 rejects full history requests over 500 jobs or 32 MiB without returning partial results. Older CLIs may show zero jobs in `status` on rejection. Size-based cleanup requires the updated Hub.
+
 ## Asynchronous jobs
 
 For asynchronous work, add `--detach` and keep the returned job `id`:

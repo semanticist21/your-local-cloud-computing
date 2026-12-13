@@ -600,6 +600,33 @@ def main():
             assert not old_result.exists() and state(submitted)["state"] == "succeeded"
             cli("cleanup", "--hub-history", "--max-total-mb", "0", "--apply")
             assert "404" in cli("jobs", "show", submitted["id"], ok=False).stderr
+            # 최신 페이지 밖에 있는 미확인 작업도 업데이트를 막고 정리 대상에서 빠져야 한다.
+            stop(hub)
+            database = sqlite3.connect(base / "hub" / "hub.sqlite")
+            for i in range(501):
+                job = dict(allowed, id=f"history-{i}", attempt_id=f"attempt-{i}",
+                           state="succeeded" if i else "unknown")
+                database.execute("INSERT INTO jobs(id,data) VALUES(?,?)", (job["id"], json.dumps(job)))
+            total = database.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+            database.commit()
+            database.close()
+            hub = start("hub", "--listen", f"127.0.0.1:{port}", "--data-dir", str(base / "hub"))
+            until(lambda: cli("workers")[0])
+            request = urllib.request.Request(hub_url + "/v1/jobs",
+                                             headers={"Authorization": "Bearer " + token.read_text().strip()})
+            try:
+                urllib.request.urlopen(request, timeout=10).close()
+                raise AssertionError("unbounded job history succeeded")
+            except urllib.error.HTTPError as error:
+                assert error.code == 422, error
+            assert cli("status")[0]["summary"]["total_jobs"] == total
+            page, _ = cli("jobs", "list")
+            assert len(page) == 50 and all("spec" not in job for job in page)
+            assert cli("jobs", "list", "--offset", "500")[0][0]["id"] == "history-0"
+            (base / "results" / "history-0").mkdir(parents=True)
+            preview, _ = cli("cleanup", "--hub-history", "--max-total-mb", "0")
+            assert "history-0" in preview["skipped_active_jobs"]
+            assert "history-1" in preview["job_ids_to_delete"] and "history-0" not in preview["job_ids_to_delete"]
             if os.name != "nt":
                 install_prefix = base / "prefix with 'quote'"
                 install_bin = install_prefix / "bin"
@@ -611,6 +638,9 @@ def main():
                 curl.chmod(0o755)
                 env = {**os.environ, "PATH": str(install_bin) + os.pathsep + os.environ["PATH"]}
                 env.pop("YLCC_PREFIX", None)
+                guarded = subprocess.run([str(installed), *prefix[1:], "update", "--apply"],
+                                         env=env, capture_output=True, text=True, timeout=10)
+                assert guarded.returncode and "active jobs remain" in guarded.stderr, guarded
                 update = subprocess.run([str(installed), "update", "--apply", "--force"],
                                         env=env, capture_output=True, text=True, timeout=10)
                 assert update.returncode and "installer exited with status" in update.stderr, update

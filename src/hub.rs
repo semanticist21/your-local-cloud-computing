@@ -127,6 +127,32 @@ struct QueuedJob {
     wait_reason: Option<String>,
     wait_reason_code: Option<String>,
 }
+// 제출 뒤 변하지 않는 파일 목록은 수십 MB가 될 수 있다. `jobs.data`에 함께 두면 상태 하나를 바꿀 때마다
+// 전부 다시 쓰고 뒤쪽 열을 읽을 때마다 전부 훑으므로 `job_inputs`에 한 번만 저장한다.
+#[derive(Serialize, Deserialize)]
+struct JobManifest {
+    inputs: Vec<FileEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    then: Vec<JobSpec>,
+}
+struct StoredJob {
+    data: String,
+    /// `None` when `data` is already complete: no inputs, or a job finished before the split.
+    manifest: Option<String>,
+}
+impl StoredJob {
+    fn decode(self) -> Result<Job> {
+        let mut job: Job = serde_json::from_str(&self.data)?;
+        if let Some(manifest) = self.manifest {
+            let manifest: JobManifest = serde_json::from_str(&manifest)?;
+            job.spec.inputs = manifest.inputs;
+            job.spec.then = manifest.then;
+        }
+        Ok(job)
+    }
+}
+/// Size of the rejoined job JSON: the manifest without its 13-byte `{"inputs":[]}` shell, which `data` already has.
+const JOB_BYTES: &str = "octet_length(data)+COALESCE((SELECT octet_length(job_inputs.data)-13 FROM job_inputs WHERE job=jobs.id),0)";
 
 fn identifier(value: &str) -> Result<()> {
     safe_relative(value)?;
@@ -185,9 +211,10 @@ impl Store {
         let limits = TransferLimits::from_env()?;
         crate::worker::private_dir(&data)?;
         crate::worker::private_dir(&data.join("blobs"))?;
-        let db = Connection::open(data.join("hub.sqlite"))?;
+        let mut db = Connection::open(data.join("hub.sqlite"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, data TEXT NOT NULL, environment TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS job_inputs (job TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS job_submissions (
                 actor TEXT NOT NULL, request_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
                 job_id TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(actor,request_key));
@@ -210,6 +237,16 @@ impl Store {
                 db.execute(&format!("ALTER TABLE metrics ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"), [])?;
             }
         }
+        // 끝난 작업은 다시 쓰지 않으므로 그대로 둔다. 전체를 옮기면 큰 DB에서 시작이 몇 분씩 걸린다.
+        let inline = "json_extract(data,'$.state') IN ('queued','assigned','waiting','running','cancelling','unknown')
+            AND (json_array_length(data,'$.spec.inputs')>0 OR json_array_length(data,'$.spec.then')>0)";
+        let tx = db.transaction()?;
+        // `json_patch` drops the null that a missing `then` leaves.
+        tx.execute(&format!("INSERT OR REPLACE INTO job_inputs(job,data) SELECT id, json_patch('{{}}',json_object(
+            'inputs',json_extract(data,'$.spec.inputs'),'then',json_extract(data,'$.spec.then')))
+            FROM jobs WHERE {inline}"), [])?;
+        tx.execute(&format!("UPDATE jobs SET data=json_remove(json_set(data,'$.spec.inputs',json('[]')),'$.spec.then') WHERE {inline}"), [])?;
+        tx.commit()?;
         let mut store = Self {
             limits,
             db,
@@ -305,7 +342,7 @@ impl Store {
         let too_large = || invalid("full job history exceeds 500 jobs or 32 MiB; use /v1/jobs/summary, smaller pages or jobs show ID");
         // 크기를 먼저 조회해 거대한 매니페스트를 역직렬화하거나 복제하지 않는다.
         let mut sizes = self.db.prepare(&format!(
-            "SELECT rowid, octet_length(data) FROM jobs ORDER BY rowid {order} LIMIT ?1 OFFSET ?2"
+            "SELECT rowid, {JOB_BYTES} FROM jobs ORDER BY rowid {order} LIMIT ?1 OFFSET ?2"
         )).map_err(anyhow::Error::from)?;
         let rows = sizes.query_map(params![limit, offset], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?))
@@ -318,7 +355,10 @@ impl Store {
             if ids.len() == 500 || size > budget { return Err(too_large()); }
             ids.push(id);
         }
-        let mut select = self.db.prepare("SELECT data FROM jobs WHERE rowid=?1").map_err(anyhow::Error::from)?;
+        let mut select = self.db.prepare(
+            "SELECT CASE WHEN job IS NULL THEN jobs.data ELSE json_patch(jobs.data,'{\"spec\":'||job_inputs.data||'}') END
+             FROM jobs LEFT JOIN job_inputs ON job=id WHERE jobs.rowid=?1"
+        ).map_err(anyhow::Error::from)?;
         let mut json = Vec::with_capacity(size);
         json.push(b'[');
         for id in ids {
@@ -363,7 +403,7 @@ impl Store {
         };
         let mut statement = self.db.prepare(&format!("SELECT json_object(
             'id',id,'state',json_extract(data,'$.state'),
-            'stored_bytes',octet_length(data),'command',COALESCE(substr({command},1,241),''),
+            'stored_bytes',{JOB_BYTES},'command',COALESCE(substr({command},1,241),''),
             'environment',json_extract(data,'$.spec.environment'),
             'worker_id',json_extract(data,'$.worker_id'),
             'created_at',json_extract(data,'$.created_at'),'updated_at',json_extract(data,'$.updated_at'),
@@ -407,7 +447,13 @@ impl Store {
         self.rows("SELECT data FROM environment_status ORDER BY worker, environment, revision")
     }
     fn job(&self, id: &str) -> Result<Option<Job>> {
-        self.one("SELECT data FROM jobs WHERE id=?1", id)
+        self.stored_job(id)?.map(StoredJob::decode).transpose()
+    }
+    fn stored_job(&self, id: &str) -> Result<Option<StoredJob>> {
+        Ok(self.db.query_row(
+            "SELECT jobs.data, job_inputs.data FROM jobs LEFT JOIN job_inputs ON job=id WHERE id=?1",
+            [id], |row| Ok(StoredJob { data: row.get(0)?, manifest: row.get(1)? }),
+        ).optional()?)
     }
 
     fn delete_job(&mut self, id: &str) -> ApiResult<()> {
@@ -420,6 +466,7 @@ impl Store {
         }
         let tx = self.db.transaction().map_err(anyhow::Error::from)?;
         tx.execute("DELETE FROM jobs WHERE id=?1", [id]).map_err(anyhow::Error::from)?;
+        tx.execute("DELETE FROM job_inputs WHERE job=?1", [id]).map_err(anyhow::Error::from)?;
         tx.execute("DELETE FROM logs WHERE job=?1", [id]).map_err(anyhow::Error::from)?;
         tx.commit().map_err(anyhow::Error::from)?;
         Ok(())
@@ -435,10 +482,13 @@ impl Store {
                 })?;
         value.map(|v| Ok(serde_json::from_str(&v)?)).transpose()
     }
+    /// Saves the fields the Hub changes after submission; everything else keeps its stored value.
     fn save_job(&mut self, job: &Job) -> Result<()> {
         self.db.execute(
-            "UPDATE jobs SET data=?2 WHERE id=?1",
-            params![job.id, encode(job)?],
+            "UPDATE jobs SET data=json_set(data,'$.state',?2,'$.worker_id',?3,'$.error',?4,'$.wait_reason',?5,
+             '$.wait_reason_code',?6,'$.spec.priority',?7,'$.updated_at',?8) WHERE id=?1",
+            params![job.id, job.state, job.worker_id, job.error, job.wait_reason, job.wait_reason_code,
+                job.spec.priority, job.updated_at as i64],
         )?;
         Ok(())
     }
@@ -1015,15 +1065,23 @@ impl Store {
     }
     fn store_job(
         &mut self,
-        job: Job,
+        mut job: Job,
         environment: Option<Environment>,
         receipt: Option<SubmissionReceipt>,
     ) -> ApiResult<Job> {
+        let manifest = JobManifest {
+            inputs: std::mem::take(&mut job.spec.inputs),
+            then: std::mem::take(&mut job.spec.then),
+        };
         let tx = self.db.transaction().map_err(anyhow::Error::from)?;
         tx.execute(
             "INSERT INTO jobs(id,data,environment) VALUES(?1,?2,?3)",
             params![job.id, encode(&job)?, environment.as_ref().map(encode).transpose()?],
         ).map_err(anyhow::Error::from)?;
+        if !manifest.inputs.is_empty() || !manifest.then.is_empty() {
+            tx.execute("INSERT INTO job_inputs(job,data) VALUES(?1,?2)", params![job.id, encode(&manifest)?])
+                .map_err(anyhow::Error::from)?;
+        }
         if let Some(SubmissionReceipt { actor, key, fingerprint, at }) = receipt {
             tx.execute("DELETE FROM job_submissions WHERE expires_at<=?1", [at])
                 .map_err(anyhow::Error::from)?;
@@ -1034,6 +1092,8 @@ impl Store {
             ).map_err(anyhow::Error::from)?;
         }
         tx.commit().map_err(anyhow::Error::from)?;
+        job.spec.inputs = manifest.inputs;
+        job.spec.then = manifest.then;
         Ok(job)
     }
     fn schedule(&mut self) -> Result<()> { self.schedule_at(now()) }
@@ -2229,7 +2289,9 @@ async fn jobs(
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 async fn job(State(state): State<Shared>, Path(id): Path<String>) -> ApiResult<Json<Job>> {
-    Ok(Json(lock(&state)?.job(&id)?.ok_or_else(|| missing("job"))?))
+    // `jobs wait` polls this; decode the manifest only after the store lock is released.
+    let stored = lock(&state)?.stored_job(&id)?.ok_or_else(|| missing("job"))?;
+    Ok(Json(stored.decode()?))
 }
 
 async fn delete_job(State(state): State<Shared>, Path(id): Path<String>) -> ApiResult<StatusCode> {
@@ -2952,7 +3014,7 @@ mod tests {
         job.spec.outputs = (0..10_000).map(|i| format!("output/{i}")).collect();
         job.results = job.spec.inputs[..1].to_vec();
         job.wait_reason = None;
-        store.save_job(&job).unwrap();
+        store_inline(&store, &job);
         store.schedule().unwrap();
         let projection = store.queued_jobs().unwrap().remove(0);
         assert!(projection.spec.inputs.is_empty() && projection.spec.outputs.is_empty());
@@ -2960,7 +3022,7 @@ mod tests {
         assert_eq!(encode(&store.job(&job.id).unwrap().unwrap().spec).unwrap(), encode(&job.spec).unwrap());
         let mut cancelled = store.add_job(spec(), None).unwrap();
         cancelled.spec = job.spec.clone();
-        store.save_job(&cancelled).unwrap();
+        store_inline(&store, &cancelled);
         store.db.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?1", [&cancelled.id]).unwrap();
         store.schedule().unwrap();
         let cancelled = store.job(&cancelled.id).unwrap().unwrap();
@@ -3212,6 +3274,118 @@ mod tests {
         store.save_status(&EnvironmentStatus { worker_id: "another-removed".into(), environment_id: "old".into(), revision: "1".into(), state: "pending".into(), error: None }).unwrap();
         store.schedule().unwrap();
     }
+    fn entries(count: usize, file: &FileEntry) -> Vec<FileEntry> {
+        (0..count).map(|i| FileEntry { path: format!("입력/\"{i}\"\t\u{1}"), ..file.clone() }).collect()
+    }
+    fn row(store: &Store, id: &str) -> (String, Option<String>) {
+        store.db.query_row("SELECT jobs.data, job_inputs.data FROM jobs LEFT JOIN job_inputs ON job=id WHERE id=?1", [id],
+            |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+    #[test]
+    fn manifests_are_stored_once_and_rejoined_for_readers() {
+        let (dir, mut store) = test_store();
+        let (session, mut rx) = worker(&mut store, "one");
+        store.control_worker("one", WorkerControl { paused: Some(true), ..Default::default() }).unwrap();
+        let file = blob(&store, "x", b"x");
+        let next = JobSpec { command: vec!["next".into()], inputs: entries(2_000, &file), ..spec() };
+        let sent = JobSpec { inputs: entries(5_000, &file), then: vec![next], ..spec() };
+        let key = Some(Uuid::new_v4());
+        let job = store.submit_job(sent.clone(), &pool_principal(), key).unwrap();
+        assert_eq!(encode(&job.spec).unwrap(), encode(&sent).unwrap());
+        assert_eq!(store.submit_job(sent.clone(), &pool_principal(), key).unwrap().id, job.id);
+        assert!(row(&store, &job.id).0.len() < 1024);
+        let plain = store.add_job(spec(), None).unwrap();
+        assert!(row(&store, &plain.id).1.is_none());
+
+        // The rejoined history is byte for byte what an inline row returns, and so is its size.
+        let page = |store: &Store| store.history_bytes(JobsQuery { limit: Some(1), offset: Some(1) }, usize::MAX).unwrap();
+        let summary = |store: &Store| store.job_summaries(&JobListQuery::default()).unwrap().jobs.remove(1).stored_bytes.unwrap();
+        let split = (page(&store), summary(&store));
+        assert_eq!(split.1 as usize, split.0.len() - 2);
+        assert!(store.history_bytes(JobsQuery { limit: Some(1), offset: Some(1) }, split.0.len() - 1).is_err());
+        let layout = row(&store, &job.id);
+        store.db.execute("UPDATE jobs SET data=?2 WHERE id=?1", params![job.id, std::str::from_utf8(&split.0[1..split.0.len() - 1]).unwrap()]).unwrap();
+        store.db.execute("DELETE FROM job_inputs", []).unwrap();
+        assert_eq!((page(&store), summary(&store)), split);
+        store.db.execute("UPDATE jobs SET data=?2 WHERE id=?1", params![job.id, layout.0]).unwrap();
+        store.db.execute("INSERT INTO job_inputs(job,data) VALUES(?1,?2)", params![job.id, layout.1]).unwrap();
+
+        // Every change after submission leaves the manifest alone, and the row it rewrites stays small.
+        store.db.execute_batch("CREATE TRIGGER immutable BEFORE UPDATE ON job_inputs BEGIN SELECT RAISE(ABORT,'manifest rewritten'); END;
+            CREATE TRIGGER small AFTER UPDATE ON jobs WHEN octet_length(new.data)>2048 BEGIN SELECT RAISE(ABORT,'manifest inlined'); END;").unwrap();
+        store.set_priority(&job.id, 7).unwrap();
+        store.control_worker("one", WorkerControl { paused: Some(false), ..Default::default() }).unwrap();
+        let HubMessage::Run { job: delivered, .. } = rx.try_recv().unwrap() else { panic!("expected assignment") };
+        assert_eq!(encode(&delivered.spec.inputs).unwrap(), encode(&sent.inputs).unwrap());
+        store.receive("one", session, WorkerMessage::Started { job_id: job.id.clone(), attempt_id: job.attempt_id.clone() }).unwrap();
+        store.receive("one", session, WorkerMessage::Log { entry: LogEntry { job_id: job.id.clone(), attempt_id: job.attempt_id.clone(), seq: 1, stream: "stdout".into(), text: "output".into() } }).unwrap();
+        store.disconnect("one", session).unwrap();
+        drop(store);
+        let mut store = Store::open(dir.path().into(), "test-token-long-enough".into()).unwrap();
+        assert_eq!(row(&store, &job.id).1, layout.1);
+        let (_session, _rx) = worker(&mut store, "one");
+        let unknown = store.job(&job.id).unwrap().unwrap();
+        assert_eq!(unknown.state, "unknown");
+        report_done(&mut store, &unknown, "succeeded", vec![]);
+        let finished = store.job(&job.id).unwrap().unwrap();
+        assert_eq!(encode(&finished.spec).unwrap(), encode(&JobSpec { priority: 7, ..sent.clone() }).unwrap());
+        let child = store.job(&finished.followups[0]).unwrap().unwrap();
+        assert_eq!(encode(&child.spec).unwrap(), encode(&sent.then[0]).unwrap());
+
+        store.delete_job(&job.id).unwrap();
+        assert_eq!(store.db.query_row("SELECT group_concat(job) FROM job_inputs", [], |r| r.get::<_, String>(0)).unwrap(), child.id);
+    }
+    #[test]
+    fn opening_an_older_database_moves_only_unfinished_manifests() {
+        let (dir, mut store) = test_store();
+        let (_session, _rx) = worker(&mut store, "one");
+        store.control_worker("one", WorkerControl { paused: Some(true), ..Default::default() }).unwrap();
+        let file = blob(&store, "x", b"x");
+        let mut jobs = vec![];
+        for (index, state) in ["queued", "assigned", "waiting", "running", "cancelling", "unknown", "succeeded", "failed", "cancelled"].into_iter().enumerate() {
+            let next = JobSpec { command: vec!["next".into()], inputs: entries(3, &file), ..spec() };
+            // Alternate shapes: inputs only, and inputs with follow-ups.
+            let then = if index % 2 == 0 { vec![] } else { vec![next] };
+            let mut job = store.add_job(JobSpec { inputs: entries(100, &file), then, ..spec() }, None).unwrap();
+            job.state = state.into();
+            store_inline(&store, &job);
+            jobs.push((job.clone(), encode(&job).unwrap()));
+        }
+        // What an older Hub's database looks like.
+        store.db.execute("DROP TABLE job_inputs", []).unwrap();
+        drop(store);
+        for _ in 0..2 {
+            let mut store = Store::open(dir.path().into(), "test-token-long-enough".into()).unwrap();
+            for (job, inline) in &jobs {
+                let (data, manifest) = row(&store, &job.id);
+                if job_is_terminal(&job.state) {
+                    assert_eq!((&data, &manifest), (inline, &None));
+                } else {
+                    assert!(data.len() < 1024);
+                    let expected = JobManifest { inputs: job.spec.inputs.clone(), then: job.spec.then.clone() };
+                    assert_eq!(manifest.unwrap(), encode(&expected).unwrap());
+                }
+                assert_eq!(encode(&store.job(&job.id).unwrap().unwrap().spec).unwrap(), encode(&job.spec).unwrap());
+            }
+            let history: Vec<Job> = serde_json::from_slice(&store.history_bytes(JobsQuery { limit: None, offset: None }, usize::MAX).unwrap()).unwrap();
+            for (stored, (job, _)) in history.iter().zip(&jobs) {
+                assert_eq!(encode(&stored.spec).unwrap(), encode(&job.spec).unwrap());
+            }
+            store.schedule().unwrap();
+        }
+        let mut store = Store::open(dir.path().into(), "test-token-long-enough".into()).unwrap();
+        store.delete_job(&jobs[6].0.id).unwrap();
+        assert!(store.job(&jobs[6].0.id).unwrap().is_none());
+        let plan: String = store.db.query_row("EXPLAIN QUERY PLAN SELECT id FROM jobs WHERE json_extract(data,'$.state') IN ('queued','assigned','waiting','running','cancelling','unknown')
+            AND (json_array_length(data,'$.spec.inputs')>0 OR json_array_length(data,'$.spec.then')>0)", [], |row| row.get(3)).unwrap();
+        assert!(plan.contains("SEARCH jobs USING INDEX jobs_state_worker"), "{plan}");
+    }
+
+    /// Writes the whole job into its row, the layout used before `job_inputs`.
+    fn store_inline(store: &Store, job: &Job) {
+        store.db.execute("UPDATE jobs SET data=?2 WHERE id=?1", params![job.id, encode(job).unwrap()]).unwrap();
+        store.db.execute("DELETE FROM job_inputs WHERE job=?1", [&job.id]).unwrap();
+    }
     fn caps() -> Capabilities {
         Capabilities {
             os: "linux".into(),
@@ -3299,7 +3473,7 @@ mod tests {
         // The follow-up's worker disappears while the parent runs.
         let mut stored = store.job(&parent.id).unwrap().unwrap();
         stored.spec.then = vec![unsatisfiable];
-        store.save_job(&stored).unwrap();
+        store_inline(&store, &stored);
         report_done(&mut store, &stored, "succeeded", vec![]);
         let parent = store.job(&parent.id).unwrap().unwrap();
         assert_eq!(parent.state, "succeeded");
@@ -3395,13 +3569,13 @@ mod tests {
             job.state = if index % 2 == 0 { "running" } else { "succeeded" }.into();
             job.worker_id = Some("one".into());
             job.spec.command = vec!["echo".into(), format!("needle-{index} {}", "가".repeat(500))];
-            store.save_job(&job).unwrap();
+            store_inline(&store, &job);
             ids.push(job.id);
         }
         let mut full = store.job(&ids[122]).unwrap().unwrap();
         full.spec.env.insert("PRIVATE".into(), "detail-only".repeat(100_000));
         full.results = vec![FileEntry { path: "answer".into(), hash: "0".repeat(64), size: 3, mode: 420 }];
-        store.save_job(&full).unwrap();
+        store_inline(&store, &full);
         let first = store.job_summaries(&JobListQuery::default()).unwrap();
         assert_eq!(first.total, 123);
         assert_eq!(first.jobs.len(), 50);

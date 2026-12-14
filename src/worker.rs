@@ -2106,6 +2106,7 @@ async fn run_attempt(
         &workdir,
         &job.spec.outputs,
         exit.as_ref().is_ok_and(|e| *e == 0),
+        &cancel,
     )
     .await;
     match exit {
@@ -2133,6 +2134,7 @@ async fn upload_outputs(
     workdir: &Path,
     outputs: &[String],
     required: bool,
+    cancel: &watch::Receiver<bool>,
 ) -> Result<Vec<FileEntry>> {
     let mut files = BTreeMap::new();
     for output in outputs {
@@ -2146,7 +2148,11 @@ async fn upload_outputs(
     }
     let mut results = vec![];
     for (_, entry) in files {
-        upload_blob(state, &entry.hash, &workdir.join(&entry.path)).await?;
+        let path = workdir.join(&entry.path);
+        hub_recovery().retry(
+            |_| upload_blob(state, &entry.hash, &path),
+            |error| !*cancel.borrow() && hub_unavailable(error),
+        ).await.with_context(|| format!("upload output {}", entry.path))?;
         results.push(entry);
     }
     Ok(results)
@@ -2320,6 +2326,20 @@ async fn ensure_blob(state: &State, hash: &str, size: Option<u64>) -> Result<Pat
     ensure_blob_bounded(state, hash, size, None).await
 }
 async fn ensure_blob_bounded(state: &State, hash: &str, size: Option<u64>, limit: Option<u64>) -> Result<PathBuf> {
+    hub_recovery().retry(|_| fetch_blob(state, hash, size, limit), hub_unavailable).await
+}
+/// Rides out a Hub restart, which would otherwise fail a job whose work is already done.
+fn hub_recovery() -> crate::client::Recovery {
+    crate::client::Recovery::within(Duration::from_secs(120))
+}
+fn hub_unavailable(error: &anyhow::Error) -> bool {
+    use reqwest::StatusCode;
+    // Without a status the request itself failed: refused, reset, timed out or cut off midway.
+    error.downcast_ref::<reqwest::Error>().is_some_and(|error| error.status().is_none_or(|status| {
+        matches!(status, StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT)
+    }))
+}
+async fn fetch_blob(state: &State, hash: &str, size: Option<u64>, limit: Option<u64>) -> Result<PathBuf> {
     validate_hash(hash)?;
     let path = state.data.join("blobs").join(hash);
     if path.exists() {
@@ -5058,6 +5078,59 @@ mod tests {
         waiting(&state, &job, "x".repeat(127) + "\u{e9}");
         let Ok(WorkerMessage::Waiting { reason, .. }) = events.try_recv() else { panic!("expected a waiting reason") };
         assert_eq!(reason.len(), 127, "truncation keeps the Hub limit on a char boundary");
+    }
+    #[tokio::test]
+    async fn blob_transfers_retry_while_the_hub_restarts_but_not_after_refusal_or_cancellation() {
+        let temp = tempfile::tempdir().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let failures = Arc::new(Mutex::new(VecDeque::new()));
+        let respond = {
+            let (requests, failures) = (requests.clone(), failures.clone());
+            move || {
+                let (requests, failures) = (requests.clone(), failures.clone());
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    match failures.lock().unwrap().pop_front() {
+                        Some(code) => (axum::http::StatusCode::from_u16(code).unwrap(), ""),
+                        None => (axum::http::StatusCode::OK, "built"),
+                    }
+                }
+            }
+        };
+        let app = axum::Router::new().route("/v1/blobs/{hash}", axum::routing::get(respond.clone()).put(respond));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut state = state_at(temp.path());
+        Arc::get_mut(&mut state).unwrap().hub = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // The stopping Hub drops the first connection before answering.
+            drop(listener.accept().await.unwrap());
+            axum::serve(listener, app).await.unwrap()
+        });
+        let workdir = temp.path().join("work");
+        fs::create_dir(&workdir).unwrap();
+        fs::write(workdir.join("app"), "built").unwrap();
+        let outputs = ["app".to_string()];
+        let (cancel, receiver) = watch::channel(false);
+        let script = |codes: &[u16]| {
+            requests.store(0, Ordering::SeqCst);
+            *failures.lock().unwrap() = codes.iter().copied().collect();
+        };
+
+        script(&[502]);
+        let results = upload_outputs(&state, &workdir, &outputs, true, &receiver).await.unwrap();
+        assert_eq!((results.len(), requests.load(Ordering::SeqCst)), (1, 2));
+        script(&[503]);
+        let path = ensure_blob(&state, &results[0].hash, Some(5)).await.unwrap();
+        assert_eq!((fs::read_to_string(path).unwrap().as_str(), requests.load(Ordering::SeqCst)), ("built", 2));
+
+        script(&[403]);
+        assert!(upload_outputs(&state, &workdir, &outputs, true, &receiver).await.is_err());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        script(&[502, 502]);
+        cancel.send(true).unwrap();
+        assert!(upload_outputs(&state, &workdir, &outputs, true, &receiver).await.is_err());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        server.abort();
     }
     #[tokio::test]
     async fn cancelling_an_attempt_interrupts_a_stalled_input_download() {

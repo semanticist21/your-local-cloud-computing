@@ -50,23 +50,34 @@ fn retryable_status(status: Option<StatusCode>) -> bool {
         | StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT))
 }
 
-#[derive(Default)]
-struct Recovery {
+pub(crate) struct Recovery {
+    window: Duration,
     deadline: Option<Instant>,
     delay: Option<Duration>,
 }
 
+impl Default for Recovery {
+    fn default() -> Self {
+        Self::within(RECOVERY_WINDOW)
+    }
+}
+
 impl Recovery {
+    /// Keeps retrying for `window` after the first failure.
+    pub(crate) fn within(window: Duration) -> Self {
+        Self { window, deadline: None, delay: None }
+    }
+
     async fn pause(&mut self) -> bool {
         let now = Instant::now();
-        let deadline = *self.deadline.get_or_insert(now + RECOVERY_WINDOW);
+        let deadline = *self.deadline.get_or_insert(now + self.window);
         let delay = self.delay.unwrap_or(POLL_INTERVAL);
         self.delay = Some((delay * 2).min(MAX_BACKOFF));
         sleep_until((now + delay).min(deadline)).await;
         Instant::now() < deadline
     }
 
-    async fn retry<T, F, Fut>(
+    pub(crate) async fn retry<T, F, Fut>(
         &mut self,
         mut operation: F,
         retryable: impl Fn(&anyhow::Error) -> bool,
@@ -455,7 +466,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_stops_at_its_deadline_and_does_not_retry_permanent_errors() {
-        let mut recovery = Recovery { deadline: Some(Instant::now()), delay: None };
+        let mut recovery = Recovery { deadline: Some(Instant::now()), ..Default::default() };
         assert!(!recovery.pause().await);
         for status in [StatusCode::UNAUTHORIZED, StatusCode::NOT_FOUND, StatusCode::UNPROCESSABLE_ENTITY] {
             assert!(!transient(&HubStatus(status, String::new()).into()));

@@ -324,6 +324,11 @@ pub async fn run(
             loop {
                 interval.tick().await;
                 collect_in_background(&state).await;
+                for runtime in &state.capabilities.runtimes {
+                    if let Err(error) = collect_container_leftovers(runtime).await {
+                        eprintln!("{runtime} cleanup: {error:#}");
+                    }
+                }
             }
         });
     }
@@ -3293,6 +3298,7 @@ const LAST_USED: &str = "last-used";
 const ATTEMPT_RETENTION: Duration = Duration::from_secs(3 * 24 * 3600);
 const UNUSED_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 const MINIMUM_AGE: Duration = Duration::from_secs(3600);
+const LEFTOVER_AGE: &str = "until=24h";
 const MAX_CACHE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 const DISK_HIGH: f64 = 0.85;
 const DISK_LOW: f64 = 0.80;
@@ -3394,6 +3400,35 @@ async fn collect_in_background(state: &Arc<State>) {
         Err(error) => eprintln!("garbage collection: {error}"),
         Ok(Ok(())) => {}
     }
+}
+
+/// Jobs that call the container runtime themselves leave anonymous volumes and untagged build
+/// stages behind. The runtime refuses to remove anything a container uses, so this also runs
+/// while jobs do. Named volumes and tagged images are never touched.
+async fn collect_container_leftovers(runtime: &str) -> Result<()> {
+    let remove = async |args: &[&str]| -> Result<std::process::Output> {
+        let mut command = Command::new(runtime);
+        command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        Ok(tokio::time::timeout(Duration::from_secs(600), command.output()).await.context("timed out")??)
+    };
+    // ponytail: Docker cannot filter volumes by age, so only Podman volumes are collected.
+    if Path::new(runtime).file_stem().is_some_and(|name| name == "podman") {
+        let mut list = Command::new(runtime);
+        // `podman volume prune` would also take named volumes.
+        list.args(["volume", "ls", "--filter", "dangling=true", "--filter", LEFTOVER_AGE, "--format", "{{.Anonymous}} {{.Name}}"]);
+        let volumes = capture(list).await?;
+        let volumes: Vec<_> = volumes.lines().filter_map(|line| line.strip_prefix("true ")).collect();
+        for names in volumes.chunks(100) {
+            // Fails for a volume taken into use since the listing, after removing the others.
+            remove(&[&["volume", "rm"], names].concat()).await?;
+        }
+        if !volumes.is_empty() {
+            eprintln!("{runtime} cleanup: {} unused anonymous volumes", volumes.len());
+        }
+    }
+    let images = remove(&["image", "prune", "--force", "--filter", LEFTOVER_AGE]).await?;
+    ensure!(images.status.success(), "image prune: {}", String::from_utf8_lossy(&images.stderr).trim());
+    Ok(())
 }
 
 enum Reclaimable {
@@ -4305,6 +4340,27 @@ mod tests {
         collect_garbage(&state, now, 100, &|_| Ok(0.5)).unwrap();
         assert!(cache.join("dependency").exists() && cache_marker(&cache).exists(), "external logical bytes do not put this cache over budget");
         assert!(external.join("keep").exists(), "external files remain untouched");
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn container_cleanup_removes_only_old_anonymous_volumes_and_untagged_images() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let calls = temp.path().join("calls");
+        let run = async |name: &str| {
+            let runtime = temp.path().join(name);
+            fs::write(&runtime, format!("#!/bin/sh\necho \"$*\" >> '{}'\n[ \"$2\" != ls ] || printf 'true aaa\\nfalse database\\ntrue bbb\\n'\n", calls.display())).unwrap();
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+            collect_container_leftovers(runtime.to_str().unwrap()).await.unwrap();
+            let log = fs::read_to_string(&calls).unwrap();
+            fs::remove_file(&calls).unwrap();
+            log.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let images = "image prune --force --filter until=24h";
+        let podman = run("podman").await;
+        assert!(podman[0].contains("--filter dangling=true --filter until=24h"), "{podman:?}");
+        assert_eq!(podman[1..], ["volume rm aaa bbb", images], "a named volume is kept");
+        assert_eq!(run("docker").await, [images]);
     }
     #[test]
     fn disk_pressure_evicts_least_recently_used_until_below_the_low_mark() {

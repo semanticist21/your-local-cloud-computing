@@ -62,6 +62,7 @@ Workers follow the usual CI/cluster retention rules, without configuration:
 - Input blobs, task caches and environment revisions unused for 7 days are removed, like GitHub Actions cache eviction.
 - Task caches over 100 GiB trigger eviction of whole caches, oldest first, even if recently used. This is a cleanup trigger, not a job admission limit.
 - When the data filesystem is over 85% full, the least recently used of those go first until it is under 80%, as the kubelet does for images. Entries used within the last hour are spared unless task caches exceed their own cap, so a disk filled by something else does not make every job rebuild.
+- Images without a tag that no container uses are removed from Podman and Docker a day after they were built. For Podman, so are unused anonymous volumes. Jobs that start containers themselves leave both behind. This covers the worker account's whole runtime, runs hourly even while jobs run, and never touches named volumes, tagged images or anything a container uses.
 - Deleting an environment from the catalogue removes its files from connected workers immediately; offline workers drop them by age.
 
 Collection runs hourly, after each attempt and at startup. Under disk pressure, a busy worker reclaims finished attempt files and unleased caches while admitting new jobs. It defers workspace, blob and environment cleanup until idle. GC logs separate lock wait, cleanup time and filesystem space reclaimed. An evicted environment is prepared again by the next job that needs it.

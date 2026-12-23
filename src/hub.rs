@@ -85,8 +85,8 @@ struct Session {
 /// Audit rows kept; older events are pruned so a busy pool cannot fill the disk.
 const AUDIT_RETENTION: i64 = 10_000;
 const SUBMISSION_RETENTION: u64 = 24 * 60 * 60;
-/// Stored files are deleted this long after the last job that uses them finished.
-const BLOB_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Finished jobs, their logs and the files only they use are deleted after this long.
+const JOB_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 struct SubmissionReceipt {
     actor: String,
@@ -1897,6 +1897,31 @@ fn store_blob(file: tempfile::NamedTempFile, path: &std::path::Path) -> std::io:
         result => result.map(drop).map_err(|error| error.error),
     }
 }
+/// A separate connection, so that reading gigabytes of job rows does not block the Hub.
+fn read_only_db(state: &Shared) -> Result<Connection> {
+    let path = state.lock().map_err(|_| anyhow::anyhow!("hub store unavailable"))?.blobs.with_file_name("hub.sqlite");
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    Ok(db)
+}
+/// Deletes the records and logs of jobs that finished before `cutoff`.
+fn expire_jobs(state: &Shared, cutoff: SystemTime) -> Result<usize> {
+    let since = cutoff.duration_since(SystemTime::UNIX_EPOCH)?.as_secs() as i64;
+    let ids = read_only_db(state)?
+        .prepare("SELECT id FROM jobs WHERE json_extract(data,'$.updated_at')<?1 AND json_extract(data,'$.state') IN ('succeeded','failed','cancelled')")?
+        .query_map([since], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut deleted = 0;
+    for id in ids {
+        // One short transaction per job keeps the Hub responsive.
+        match state.lock().map_err(|_| anyhow::anyhow!("hub store unavailable"))?.delete_job(&id) {
+            Ok(()) => deleted += 1,
+            Err(ApiError(StatusCode::CONFLICT, _)) => {} // Retried since the query.
+            Err(error) => bail!("delete job {id}: {}", error.1),
+        }
+    }
+    Ok(deleted)
+}
 /// Deletes files older than `cutoff` that no unfinished job, or job updated since then, refers to.
 fn expire_blobs(state: &Shared, cutoff: SystemTime) -> Result<(usize, u64)> {
     let blobs = state.lock().map_err(|_| anyhow::anyhow!("hub store unavailable"))?.blobs.clone();
@@ -1909,9 +1934,7 @@ fn expire_blobs(state: &Shared, cutoff: SystemTime) -> Result<(usize, u64)> {
             expired.insert(name);
         }
     }
-    // A separate connection, so that reading gigabytes of job rows does not block the Hub.
-    let db = Connection::open_with_flags(blobs.with_file_name("hub.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(Duration::from_secs(5))?;
+    let db = read_only_db(state)?;
     let live = "(json_extract(jobs.data,'$.updated_at')>=?1 OR json_extract(jobs.data,'$.state') NOT IN ('succeeded','failed','cancelled'))";
     let since = cutoff.duration_since(SystemTime::UNIX_EPOCH)?.as_secs() as i64;
     for query in [
@@ -1963,8 +1986,12 @@ pub async fn run(listen: String, data_dir: PathBuf, token_file: PathBuf) -> Resu
         loop {
             tick.tick().await;
             let state = cleaner.clone();
-            match tokio::task::spawn_blocking(move || expire_blobs(&state, SystemTime::now() - BLOB_RETENTION)).await {
-                Ok(Ok((files, bytes))) => eprintln!("hub cleanup: removed {files} expired files, {} MiB", bytes >> 20),
+            match tokio::task::spawn_blocking(move || {
+                let cutoff = SystemTime::now() - JOB_RETENTION;
+                let jobs = expire_jobs(&state, cutoff)?;
+                expire_blobs(&state, cutoff).map(|(files, bytes)| (jobs, files, bytes))
+            }).await {
+                Ok(Ok((jobs, files, bytes))) => eprintln!("hub cleanup: removed {jobs} expired jobs and {files} files, {} MiB", bytes >> 20),
                 Ok(Err(error)) => eprintln!("hub cleanup: {error:#}"),
                 Err(error) => eprintln!("hub cleanup: {error}"),
             }
@@ -4931,24 +4958,30 @@ mod tests {
     }
 
     #[test]
-    fn expired_files_go_once_no_unfinished_or_recent_job_uses_them() {
+    fn expired_jobs_go_with_the_files_only_they_used() {
         let (_dir, mut store) = test_store();
         let _worker = worker(&mut store, "one");
         let age = |store: &Store, file: &FileEntry| std::fs::File::options().write(true).open(store.blobs.join(&file.hash))
-            .unwrap().set_modified(SystemTime::now() - 2 * BLOB_RETENTION).unwrap();
+            .unwrap().set_modified(SystemTime::now() - 2 * JOB_RETENTION).unwrap();
         let names = ["unused", "queued", "then", "recent", "old", "fresh"];
         let [unused, queued, then, recent, old, fresh] = names.map(|name| blob(&store, name, name.as_bytes()));
         let next = JobSpec { inputs: vec![then.clone()], ..spec() };
         store.add_job(JobSpec { inputs: vec![queued.clone()], then: vec![next], ..spec() }, None).unwrap();
-        for (file, updated) in [(&recent, now()), (&old, now() - 2 * BLOB_RETENTION.as_secs())] {
+        for (file, updated) in [(&recent, now()), (&old, now() - 2 * JOB_RETENTION.as_secs())] {
             let job = store.add_job(JobSpec { inputs: vec![file.clone()], ..spec() }, None).unwrap();
             store.db.execute("UPDATE jobs SET data=json_set(data,'$.state','succeeded','$.updated_at',?2) WHERE id=?1",
                 params![job.id, updated as i64]).unwrap();
         }
         for file in [&unused, &queued, &then, &recent, &old] { age(&store, file); }
+        store.db.execute("INSERT INTO logs(job,attempt,seq,data) SELECT id,'a',1,'{}' FROM jobs", []).unwrap();
         let blobs = store.blobs.clone();
         let state = Arc::new(Mutex::new(store));
-        let removed = expire_blobs(&state, SystemTime::now() - BLOB_RETENTION).unwrap();
+        assert_eq!(expire_jobs(&state, SystemTime::now() - JOB_RETENTION).unwrap(), 1);
+        for table in ["jobs", "job_inputs", "logs"] {
+            let left: i64 = state.lock().unwrap().db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(left, 2, "{table}: only the unfinished and recent jobs stay");
+        }
+        let removed = expire_blobs(&state, SystemTime::now() - JOB_RETENTION).unwrap();
         assert_eq!(removed, (2, unused.size + old.size));
         for file in [&queued, &then, &recent, &fresh] { assert!(blobs.join(&file.hash).is_file(), "{}", file.path); }
         for file in [&unused, &old] { assert!(!blobs.join(&file.hash).exists(), "{}", file.path); }
@@ -4956,7 +4989,7 @@ mod tests {
         age(&state.lock().unwrap(), &recent);
         state.lock().unwrap().validate_files(std::slice::from_ref(&recent)).unwrap();
         state.lock().unwrap().db.execute("DELETE FROM jobs", []).unwrap();
-        expire_blobs(&state, SystemTime::now() - BLOB_RETENTION).unwrap();
+        expire_blobs(&state, SystemTime::now() - JOB_RETENTION).unwrap();
         assert!(blobs.join(&recent.hash).is_file());
     }
 

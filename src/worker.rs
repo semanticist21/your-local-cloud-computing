@@ -5142,7 +5142,8 @@ mod tests {
         let failures = Arc::new(Mutex::new(VecDeque::new()));
         let respond = {
             let (requests, failures) = (requests.clone(), failures.clone());
-            move || {
+            // Reads the whole upload: closing a connection with unread data resets it, which adds a retry.
+            move |_: axum::body::Bytes| {
                 let (requests, failures) = (requests.clone(), failures.clone());
                 async move {
                     requests.fetch_add(1, Ordering::SeqCst);

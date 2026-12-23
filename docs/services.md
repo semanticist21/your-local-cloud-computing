@@ -67,6 +67,10 @@ Workers follow the usual CI/cluster retention rules, without configuration:
 
 Collection runs hourly, after each attempt and at startup. Under disk pressure, a busy worker reclaims finished attempt files and unleased caches while admitting new jobs. It defers workspace, blob and environment cleanup until idle. GC logs separate lock wait, cleanup time and filesystem space reclaimed. An evicted environment is prepared again by the next job that needs it.
 
+## Hub file cleanup
+
+The Hub deletes uploaded inputs and job results 30 days after the last job that uses them finished, once a day and at startup. Files of unfinished jobs stay. Job records and logs stay until `ylcc cleanup --hub-history` removes them.
+
 ## Reconnection and transport bounds
 
 Current workers send a small Hello, reconcile attempt identities/states, then recover logs from the Hub's contiguous stored cursor and send changed results separately. A single writer orders each attempt's logs before its completion report; command reception and heartbeats continue during backfill. Streamed assignments are journaled before download, survive reconnection/restart and are cancelled with their attempt. Old workers retain the legacy handshake until updated.

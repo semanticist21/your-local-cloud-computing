@@ -26,7 +26,7 @@ use std::{
     io::BufReader,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{io::AsyncWriteExt, sync::{mpsc, OwnedSemaphorePermit, Semaphore}};
 use tokio_util::io::ReaderStream;
@@ -85,6 +85,8 @@ struct Session {
 /// Audit rows kept; older events are pruned so a busy pool cannot fill the disk.
 const AUDIT_RETENTION: i64 = 10_000;
 const SUBMISSION_RETENTION: u64 = 24 * 60 * 60;
+/// Stored files are deleted this long after the last job that uses them finished.
+const BLOB_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 struct SubmissionReceipt {
     actor: String,
@@ -939,6 +941,7 @@ impl Store {
             if !metadata.is_file() || metadata.len() != file.size {
                 bail!("blob size mismatch for {}", file.path)
             }
+            keep_blob(&self.blobs.join(&file.hash), &metadata)?;
         }
         for path in &paths {
             let mut ancestor = path.rsplit_once('/').map(|(parent, _)| parent);
@@ -1879,6 +1882,66 @@ fn incompatibilities(
         .collect()
 }
 
+/// Restarts a stored file's retention: a job is about to use it, but no job row names it yet.
+fn keep_blob(path: &std::path::Path, metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    let now = SystemTime::now();
+    // A day of slack avoids rewriting timestamps on every submission of the same project.
+    if now.duration_since(metadata.modified()?).is_ok_and(|age| age > Duration::from_secs(24 * 60 * 60)) {
+        std::fs::File::options().write(true).open(path)?.set_modified(now)?;
+    }
+    Ok(())
+}
+fn store_blob(file: tempfile::NamedTempFile, path: &std::path::Path) -> std::io::Result<()> {
+    match file.persist_noclobber(path) {
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => keep_blob(path, &std::fs::metadata(path)?),
+        result => result.map(drop).map_err(|error| error.error),
+    }
+}
+/// Deletes files older than `cutoff` that no unfinished job, or job updated since then, refers to.
+fn expire_blobs(state: &Shared, cutoff: SystemTime) -> Result<(usize, u64)> {
+    let blobs = state.lock().map_err(|_| anyhow::anyhow!("hub store unavailable"))?.blobs.clone();
+    let mut expired = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(&blobs)? {
+        let entry = entry?;
+        // An upload may rename its temporary file while the directory is being read.
+        let Ok(metadata) = entry.metadata() else { continue };
+        if metadata.is_file() && metadata.modified()? < cutoff && let Ok(name) = entry.file_name().into_string() {
+            expired.insert(name);
+        }
+    }
+    // A separate connection, so that reading gigabytes of job rows does not block the Hub.
+    let db = Connection::open_with_flags(blobs.with_file_name("hub.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    let live = "(json_extract(jobs.data,'$.updated_at')>=?1 OR json_extract(jobs.data,'$.state') NOT IN ('succeeded','failed','cancelled'))";
+    let since = cutoff.duration_since(SystemTime::UNIX_EPOCH)?.as_secs() as i64;
+    for query in [
+        format!("SELECT data FROM jobs WHERE {live}"),
+        format!("SELECT job_inputs.data FROM job_inputs JOIN jobs ON id=job WHERE {live}"),
+    ] {
+        let mut statement = db.prepare(&query)?;
+        let mut rows = statement.query([since])?;
+        while let Some(row) = rows.next()? {
+            // Any 64-digit hex string counts as a reference, wherever a job row holds it.
+            for word in row.get_ref(0)?.as_str()?.split(|c: char| !c.is_ascii_hexdigit()) {
+                if word.len() == 64 { expired.remove(word); }
+            }
+        }
+    }
+    let (mut files, mut bytes) = (0, 0);
+    for name in expired {
+        let path = blobs.join(name);
+        // Submissions call `keep_blob` under this lock, so a file they just claimed is seen here.
+        let _store = state.lock().map_err(|_| anyhow::anyhow!("hub store unavailable"))?;
+        let Ok(metadata) = std::fs::metadata(&path) else { continue };
+        if metadata.modified()? < cutoff {
+            std::fs::remove_file(&path)?;
+            files += 1;
+            bytes += metadata.len();
+        }
+    }
+    Ok((files, bytes))
+}
+
 pub async fn run(listen: String, data_dir: PathBuf, token_file: PathBuf) -> Result<()> {
     let token = crate::client::read_token(&token_file)?;
     let state = Arc::new(Mutex::new(Store::open(data_dir, token)?));
@@ -1894,12 +1957,26 @@ pub async fn run(listen: String, data_dir: PathBuf, token_file: PathBuf) -> Resu
                 && let Err(error) = store.schedule() { eprintln!("hub scheduler: {error:#}"); }
         }
     });
+    let cleaner = state.clone();
+    let cleanup = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+        loop {
+            tick.tick().await;
+            let state = cleaner.clone();
+            match tokio::task::spawn_blocking(move || expire_blobs(&state, SystemTime::now() - BLOB_RETENTION)).await {
+                Ok(Ok((files, bytes))) => eprintln!("hub cleanup: removed {files} expired files, {} MiB", bytes >> 20),
+                Ok(Err(error)) => eprintln!("hub cleanup: {error:#}"),
+                Err(error) => eprintln!("hub cleanup: {error}"),
+            }
+        }
+    });
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await;
     task.abort();
+    cleanup.abort();
     result?;
     Ok(())
 }
@@ -2404,8 +2481,10 @@ async fn missing_blobs(
     let mut hashes = BTreeSet::new();
     for hash in request.hashes {
         validate_hash(&hash).map_err(invalid)?;
-        if !store.blobs.join(&hash).is_file() {
-            hashes.insert(hash);
+        let path = store.blobs.join(&hash);
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => keep_blob(&path, &metadata).map_err(anyhow::Error::from)?,
+            _ => { hashes.insert(hash); }
         }
     }
     Ok(Json(MissingBlobs {
@@ -2434,11 +2513,7 @@ async fn put_blob(
         return Err(invalid("body does not match requested SHA-256"));
     }
     drop(file);
-    if let Err(error) = temporary.persist_noclobber(directory.join(&hash))
-        && error.error.kind() != std::io::ErrorKind::AlreadyExists
-    {
-        return Err(anyhow::Error::from(error.error).into());
-    }
+    store_blob(temporary, &directory.join(&hash)).map_err(anyhow::Error::from)?;
     Ok(StatusCode::CREATED)
 }
 async fn get_blob(State(state): State<Shared>, Path(hash): Path<String>) -> ApiResult<Response> {
@@ -2446,7 +2521,7 @@ async fn get_blob(State(state): State<Shared>, Path(hash): Path<String>) -> ApiR
     let path = lock(&state)?.blobs.join(hash);
     let file = tokio::fs::File::open(path).await.map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            missing("blob")
+            ApiError(StatusCode::NOT_FOUND, "file not found; the Hub deletes job files 30 days after their last use".into())
         } else {
             anyhow::Error::from(error).into()
         }
@@ -2751,11 +2826,7 @@ async fn socket_loop(state: Shared, mut socket: WebSocket, principal: Principal,
                     }
                     let text = if incremental && size > WS_INLINE_BYTES as u64 {
                         anyhow::ensure!(matches!(outgoing, HubMessage::Run { .. } | HubMessage::Prepare { .. }), "unsupported large hub message");
-                        match file.persist_noclobber(blobs.join(&hash)) {
-                            Ok(_) => {},
-                            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {},
-                            Err(error) => return Err(error.into()),
-                        }
+                        store_blob(file, &blobs.join(&hash))?;
                         let reference = match outgoing {
                             HubMessage::Run { job, .. } => HubMessage::RunRef { job_id: job.id, attempt_id: job.attempt_id, hash },
                             _ => HubMessage::Metadata { hash },
@@ -4857,6 +4928,36 @@ mod tests {
         assert_eq!(events[0].seq, events.iter().map(|e| e.seq).max().unwrap(), "newest first");
         let older = store.audit_events(5, Some(events[0].seq)).unwrap();
         assert!(older.iter().all(|e| e.seq < events[0].seq) && older.len() == 5);
+    }
+
+    #[test]
+    fn expired_files_go_once_no_unfinished_or_recent_job_uses_them() {
+        let (_dir, mut store) = test_store();
+        let _worker = worker(&mut store, "one");
+        let age = |store: &Store, file: &FileEntry| std::fs::File::options().write(true).open(store.blobs.join(&file.hash))
+            .unwrap().set_modified(SystemTime::now() - 2 * BLOB_RETENTION).unwrap();
+        let names = ["unused", "queued", "then", "recent", "old", "fresh"];
+        let [unused, queued, then, recent, old, fresh] = names.map(|name| blob(&store, name, name.as_bytes()));
+        let next = JobSpec { inputs: vec![then.clone()], ..spec() };
+        store.add_job(JobSpec { inputs: vec![queued.clone()], then: vec![next], ..spec() }, None).unwrap();
+        for (file, updated) in [(&recent, now()), (&old, now() - 2 * BLOB_RETENTION.as_secs())] {
+            let job = store.add_job(JobSpec { inputs: vec![file.clone()], ..spec() }, None).unwrap();
+            store.db.execute("UPDATE jobs SET data=json_set(data,'$.state','succeeded','$.updated_at',?2) WHERE id=?1",
+                params![job.id, updated as i64]).unwrap();
+        }
+        for file in [&unused, &queued, &then, &recent, &old] { age(&store, file); }
+        let blobs = store.blobs.clone();
+        let state = Arc::new(Mutex::new(store));
+        let removed = expire_blobs(&state, SystemTime::now() - BLOB_RETENTION).unwrap();
+        assert_eq!(removed, (2, unused.size + old.size));
+        for file in [&queued, &then, &recent, &fresh] { assert!(blobs.join(&file.hash).is_file(), "{}", file.path); }
+        for file in [&unused, &old] { assert!(!blobs.join(&file.hash).exists(), "{}", file.path); }
+        // Submitting again restarts the retention of a file that only old jobs used.
+        age(&state.lock().unwrap(), &recent);
+        state.lock().unwrap().validate_files(std::slice::from_ref(&recent)).unwrap();
+        state.lock().unwrap().db.execute("DELETE FROM jobs", []).unwrap();
+        expire_blobs(&state, SystemTime::now() - BLOB_RETENTION).unwrap();
+        assert!(blobs.join(&recent.hash).is_file());
     }
 
     #[test]

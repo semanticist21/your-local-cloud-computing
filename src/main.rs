@@ -50,6 +50,9 @@ enum Commands {
         data_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 1)]
         max_jobs: usize,
+        /// Shared download cap in decimal MB/s for Hub inputs and native curl (default unlimited).
+        #[arg(long)]
+        download_mb_per_sec: Option<std::num::NonZeroU32>,
         /// Command policy YAML; without it the worker runs every job it is assigned.
         #[arg(long)]
         policy: Option<PathBuf>,
@@ -1137,6 +1140,7 @@ async fn execute() -> Result<()> {
             id,
             data_dir,
             max_jobs,
+            download_mb_per_sec,
             policy,
             no_metrics,
         } => {
@@ -1150,6 +1154,7 @@ async fn execute() -> Result<()> {
                 max_jobs,
                 policy,
                 !no_metrics,
+                download_mb_per_sec,
             )
             .await
         }
@@ -1802,10 +1807,18 @@ async fn execute() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn worker_download_limit_requires_positive_megabytes() {
+        let parse = |rate| Cli::try_parse_from(["ylcc", "worker", "--download-mb-per-sec", rate]);
+        assert!(parse("0").is_err());
+        assert!(matches!(parse("10").unwrap().command, Commands::Worker { download_mb_per_sec: Some(rate), .. } if rate.get() == 10));
+    }
 
     #[test]
     fn host_cli_parses_complete_configuration_and_requires_a_cpu_source() {

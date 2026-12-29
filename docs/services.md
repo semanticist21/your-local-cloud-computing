@@ -41,6 +41,12 @@ For a standalone native worker denied removable-volume access, a Mac administrat
 
 Remove the user service with `ylcc service uninstall --role worker` (or `hub`). This retains tokens and workload data; remove those explicitly only when no longer needed. System-user LaunchDaemon removal uses `service uninstall --role worker --system-user SERVICE_USER` as an administrator.
 
+## Worker download limit
+
+Use `ylcc worker --download-mb-per-sec 10` to share 10 MB/s (10,000,000 bytes per second) across Hub inputs and native curl downloads, including setup and verification. For a service, put the positive integer `10` in a UTF-8 file named `download-mb-per-sec` in the worker's data directory before startup. The flag takes precedence. Remove both settings for unlimited downloads on the next start. The worker keeps accepting jobs.
+
+The worker sets `CURL_HOME` for native tasks to route curl through an authenticated loopback SOCKS5 proxy. Existing proxy settings or curl configuration can exclude curl from the limit. `NO_PROXY`, `curl -q` and explicit proxy overrides can bypass it. Other download tools, container traffic and uploads are outside this limit.
+
 ## Updating workers
 
 Admins can also use **Update to v…** in the dashboard worker list or detail page. The Hub holds new assignments until the worker reconnects on the requested version, even if the browser is closed or the Hub restarts. Running jobs finish first; the operator’s existing pause setting is preserved. The dashboard shows update failures and skips container, offline and policy-restricted workers.

@@ -1,5 +1,8 @@
 use crate::model::*;
 use crate::policy::Policy;
+#[path = "worker_bandwidth.rs"]
+mod bandwidth;
+use bandwidth::DownloadLimit;
 #[cfg(windows)]
 #[path = "worker_windows.rs"]
 mod windows;
@@ -50,6 +53,7 @@ struct Attempt {
 }
 struct State {
     limits: TransferLimits,
+    download_limit: Option<DownloadLimit>,
     peer_metadata: AtomicUsize,
     hub: String,
     token: String,
@@ -233,6 +237,7 @@ impl State {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     hub: String,
     token_file: PathBuf,
@@ -241,6 +246,7 @@ pub async fn run(
     max_jobs: usize,
     policy: Option<Policy>,
     metrics: bool,
+    download_mb_per_sec: Option<std::num::NonZeroU32>,
 ) -> Result<()> {
     let executable = std::env::current_exe()
         .and_then(fs::canonicalize)
@@ -286,6 +292,7 @@ pub async fn run(
     let (events, _) = broadcast::channel(4096);
     let state = Arc::new(State {
         limits,
+        download_limit: DownloadLimit::start(&data, download_mb_per_sec).await?,
         peer_metadata: AtomicUsize::new(LEGACY_METADATA_BYTES),
         hub: hub.trim_end_matches('/').into(),
         token,
@@ -1215,6 +1222,7 @@ fn validate_windows_inputs(inputs: &[FileEntry]) -> Result<()> {
 }
 
 fn expanded_env(
+    download_limit: Option<&DownloadLimit>,
     environment: Option<&Environment>,
     job: Option<&JobSpec>,
     dir: &Path,
@@ -1259,6 +1267,9 @@ fn expanded_env(
                     .replace("${PATH}", &path),
             );
         }
+    }
+    if !image && let Some(limit) = download_limit {
+        limit.configure_curl(&mut values);
     }
     values.insert("YLCC_ENV_DIR".into(), env_dir);
     values
@@ -1979,7 +1990,7 @@ async fn run_attempt(
     } else {
         None
     };
-    let mut values = expanded_env(environment, Some(&job.spec), &env_dir, path.as_deref());
+    let mut values = expanded_env(state.download_limit.as_ref(), environment, Some(&job.spec), &env_dir, path.as_deref());
     values.insert("YLCC_JOB_ID".into(), job.id.clone());
     values.insert("YLCC_ATTEMPT_ID".into(), job.attempt_id.clone());
     if image.is_none() {
@@ -2380,7 +2391,11 @@ async fn fetch_blob(state: &State, hash: &str, size: Option<u64>, limit: Option<
                 "blob exceeds declared size"
             );
             digest.update(&chunk);
-            file.write_all(&chunk).await?;
+            if let Some(limit) = &state.download_limit {
+                limit.write(&mut file, &chunk).await?;
+            } else {
+                file.write_all(&chunk).await?;
+            }
         }
         file.sync_all().await?;
         ensure!(
@@ -2778,7 +2793,7 @@ async fn verify_environment(
     } else {
         None
     };
-    let values = expanded_env(Some(environment), None, &dir, path.as_deref());
+    let values = expanded_env(state.download_limit.as_ref(), Some(environment), None, &dir, path.as_deref());
     let context = image.map(|image| (&**state, image, dir.as_path(), dir.as_path()));
     verify_tools(&environment.requirements, &values, context).await?;
     if let Some(image) = image {
@@ -2931,7 +2946,7 @@ async fn prepare(state: &Arc<State>, environment: &Environment, explicit: bool) 
             let mut inspect = Command::new(runtime); inspect.args(["image", "inspect", "--format", "{{.Id}}", image]);
             image_id = Some(normalize_image_id(&capture(inspect).await?)?);
         } else {
-            let values = expanded_env(Some(environment), None, &dir, None);
+            let values = expanded_env(state.download_limit.as_ref(), Some(environment), None, &dir, None);
             for script in &environment.setup {
                 logger.log(state, "system", "preparing environment\n".into())?;
                 let mut command = native_recipe(script); command.current_dir(&dir).envs(&values);
@@ -3747,6 +3762,7 @@ mod tests {
         let (events, _) = broadcast::channel(100);
         Arc::new(State {
             limits: TransferLimits::default(),
+            download_limit: None,
             peer_metadata: AtomicUsize::new(LEGACY_METADATA_BYTES),
             hub: "http://127.0.0.1:1".into(),
             token: "test-token".into(),
@@ -5136,6 +5152,58 @@ mod tests {
         assert_eq!(reason.len(), 127, "truncation keeps the Hub limit on a char boundary");
     }
     #[tokio::test]
+    async fn hub_and_two_native_curls_share_one_worker_download_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut worker = state_at(temp.path());
+        let state = Arc::get_mut(&mut worker).unwrap();
+        assert!(DownloadLimit::start(&state.data, None).await.unwrap().is_none());
+        let setting = state.data.join("download-mb-per-sec");
+        fs::write(&setting, "0").unwrap();
+        assert!(DownloadLimit::start(&state.data, None).await.is_err());
+        fs::write(&setting, "\u{feff}10\r\n").unwrap();
+        state.download_limit = DownloadLimit::start(&state.data, None).await.unwrap();
+        let limit = state.download_limit.as_ref();
+        // Isolate curl discovery from the test runner's proxy settings and home directories.
+        let mut env = Environment::default();
+        for key in ["CURL_HOME", "http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            env.env.insert(key.into(), String::new());
+        }
+        for key in ["HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME"] {
+            env.env.insert(key.into(), state.data.to_string_lossy().into_owned());
+        }
+        let native = expanded_env(limit, Some(&env), None, &state.data, None);
+        assert_eq!(Path::new(&native["CURL_HOME"]), state.data.join("curl-home"));
+        env.env.clear();
+        let proxy = if cfg!(windows) { "Https_Proxy" } else { "https_proxy" };
+        env.env.insert(proxy.into(), "http://proxy.invalid".into());
+        assert!(!expanded_env(limit, Some(&env), None, &state.data, None).contains_key("CURL_HOME"));
+        assert!(!expanded_env(limit, None, None, &state.data, Some("/bin")).contains_key("CURL_HOME"));
+
+        const SIZE: usize = 4_000_000;
+        let payload = axum::body::Bytes::from(vec![42; SIZE]);
+        let hash = hex::encode(Sha256::digest(&payload));
+        let app = axum::Router::new().fallback(move || async move { payload });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        state.hub = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let curl = || async {
+            let output = Command::new("curl")
+                .envs(&native)
+                .args(["--noproxy", "", "-fsS", "--max-time", "20", &state.hub])
+                .output().await.unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(hex::encode(Sha256::digest(&output.stdout)), hash);
+        };
+        let start = Instant::now();
+        let (blob, (), ()) = tokio::join!(fetch_blob(state, &hash, Some(SIZE as u64), None), curl(), curl());
+        blob.unwrap();
+        server.abort();
+        let elapsed = start.elapsed();
+        eprintln!("12 MB across Hub and two curls in {elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(1170), "limit exceeded: {elapsed:?}");
+    }
+
+    #[tokio::test]
     async fn blob_transfers_retry_while_the_hub_restarts_but_not_after_refusal_or_cancellation() {
         let temp = tempfile::tempdir().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -5375,6 +5443,7 @@ mod tests {
             .env
             .insert("PATH".into(), "${YLCC_ENV_DIR}/custom:${PATH}".into());
         let values = expanded_env(
+            None,
             Some(&environment),
             None,
             Path::new("/not-the-image-home"),
@@ -5428,7 +5497,7 @@ mod tests {
         environment
             .env
             .insert("OTHER".into(), "$(echo bad):${UNKNOWN}".into());
-        let values = expanded_env(Some(&environment), None, Path::new("/tmp/tools"), None);
+        let values = expanded_env(None, Some(&environment), None, Path::new("/tmp/tools"), None);
         assert!(values["PATH"].starts_with(if cfg!(windows) {
             "/tmp/tools/custom:/tmp/tools/bin;"
         } else {

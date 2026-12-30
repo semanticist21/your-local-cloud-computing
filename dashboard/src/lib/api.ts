@@ -33,6 +33,7 @@ export type WorkerInfo = {
   paused: boolean
   online: boolean
   last_seen: number
+  gpu_percent?: number
   version?: string
   updating?: string | null
   update_error?: string | null
@@ -353,6 +354,7 @@ export const jobLogsQuery = (jobId: string, active: boolean) =>
 export type WorkerMetrics = {
   at: number
   cpu_percent: number
+  gpu_percent?: number
   memory_used: number
   memory_total: number
   load: number
@@ -367,7 +369,7 @@ export const workerMetricsQuery = (workerId: string, range: number) =>
     queryKey: ['worker-metrics', workerId, range],
     queryFn: () => get<WorkerMetrics[]>(`/v1/workers/${encodeURIComponent(workerId)}/metrics?range=${range}`),
     refetchInterval: 15000,
-    placeholderData: keepPreviousData,
+    placeholderData: (previous, query) => query?.queryKey[1] === workerId ? previous : undefined,
   })
 
 export const errorMessage = (error: unknown) => (error instanceof Error ? error.message : 'Could not reach the Hub.')

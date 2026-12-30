@@ -2,6 +2,8 @@ use crate::model::*;
 use crate::policy::Policy;
 #[path = "worker_bandwidth.rs"]
 mod bandwidth;
+#[path = "worker_gpu.rs"]
+mod gpu;
 use bandwidth::DownloadLimit;
 #[cfg(windows)]
 #[path = "worker_windows.rs"]
@@ -609,6 +611,8 @@ async fn connection(state: Arc<State>) -> Result<()> {
         tokio::pin!(metrics_probe);
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
         heartbeat.tick().await;
+        // Keep forwarding logs and pongs while the driver responds.
+        let mut probes = futures_util::stream::FuturesUnordered::new();
         loop {
             let message = tokio::select! {
                 text = out_rx.recv() => { let Some(text) = text else { break }; Message::Text(text.into()) },
@@ -618,12 +622,15 @@ async fn connection(state: Arc<State>) -> Result<()> {
                     sampler = supported.then(|| Sampler { cpu: cpu_ticks() });
                     continue;
                 }
-                _ = heartbeat.tick() => {
-                    let message = match sampler.as_mut() {
-                        Some(sampler) => WorkerMessage::Metrics { metrics: sampler.sample(&state.data) },
-                        None => WorkerMessage::Heartbeat,
-                    };
-                    Message::Text(serde_json::to_string(&message)?.into())
+                _ = heartbeat.tick(), if probes.is_empty() => {
+                    if let Some(sampler) = sampler.as_mut() {
+                        probes.push(gpu::measure(sampler.sample(&state.data)));
+                        continue;
+                    }
+                    Message::Text(serde_json::to_string(&WorkerMessage::Heartbeat)?.into())
+                }
+                Some(metrics) = probes.next(), if !probes.is_empty() => {
+                    Message::Text(serde_json::to_string(&WorkerMessage::Metrics { metrics })?.into())
                 }
             };
             sink.send(message).await?;
@@ -950,7 +957,7 @@ struct Sampler {
     cpu: Option<(u64, u64)>,
 }
 impl Sampler {
-    /// A value the OS cannot report is sent as 0.
+    /// GPU measurements are added separately without blocking the socket writer.
     fn sample(&mut self, data: &Path) -> WorkerMetrics {
         let cpu = cpu_ticks();
         let measurement = match (self.cpu, cpu) {
@@ -967,6 +974,7 @@ impl Sampler {
             at: 0,
             cpu_percent: measurement.filter(|_| valid).unwrap_or_default(),
             cpu_valid: Some(valid),
+            gpu_percent: None,
             memory_used,
             memory_total,
             load: load_average().unwrap_or_default(),

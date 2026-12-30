@@ -17,3 +17,9 @@ From the [support checkout](install.md#download-examples-and-agent-support-files
 ```
 
 macOS/Xcode work requires a native Mac worker and the appropriate SDK. Requesting Linux x86_64 from an Apple Silicon laptop selects a matching worker; it does not make the result a macOS executable. Cross-compilation needs the relevant linker/sysroot/SDK and an explicit build command. Emulation is not implemented.
+
+## Dashboard utilization
+
+The worker list shows the busiest GPU on each host. Open a worker for 1-hour, 24-hour and 7-day history. Workers sample every 15 seconds. `0%` means idle. A dash means no current reading, including older or disconnected workers and workers running with `--no-metrics`.
+
+The worker reads NVIDIA utilization with `nvidia-smi` on Windows and Linux, DRM `gpu_busy_percent` on supported Linux devices and IOAccelerator device utilization on macOS. These are host measurements across all workloads. Scheduling backends such as CUDA and Metal are listed separately.

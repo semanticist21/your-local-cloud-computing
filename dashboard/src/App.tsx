@@ -19,6 +19,7 @@ import {
   CircleAlert,
   Clock3,
   Cpu,
+  Microchip,
   FileText,
   KeyRound,
   LayoutDashboard,
@@ -513,7 +514,7 @@ function WorkerPage() {
           <Detail label="Resources">{caps.cpus} CPU · {formatMemory(caps.memory_bytes)}</Detail>
           <Detail label="Running jobs">{counts?.active ?? 0} / {worker.max_jobs}</Detail>
           <Detail label="Connection"><Connection worker={worker} /></Detail>
-          <Detail label="GPU">{caps.gpu.length ? caps.gpu.join(', ') : 'None'}</Detail>
+          <Detail label="GPU backends">{caps.gpu.length ? caps.gpu.join(', ') : 'None reported'}</Detail>
           <Detail label="Runtimes">{caps.runtimes.length ? caps.runtimes.join(', ') : 'None'}</Detail>
           <Detail label="Containerized">{caps.containerized ? 'Yes' : 'No'}</Detail>
           <Detail label="CPU features">{caps.cpu_features?.length ? `${caps.cpu_features.length} reported` : 'None reported'}</Detail>
@@ -583,7 +584,10 @@ function WorkersTable({ workers, jobsByWorker }: { workers: WorkerInfo[]; jobsBy
           <td><div className="worker-name"><span className={`worker-avatar worker-avatar-${worker.capabilities.os}`}>{osGlyph(worker.capabilities.os)}</span><Link className="table-link" to="/workers/$workerId" params={{ workerId: worker.id }}>{worker.id}</Link></div></td>
           <td onClick={(event) => event.stopPropagation()}><WorkerState worker={worker} activeJobs={jobsByWorker.get(worker.id) ?? 0} />{worker.capabilities.policy && <> <PolicyBadge policy={worker.capabilities.policy} /></>}<ResumeWorker worker={worker} /></td>
           <td><span className="platform-name">{worker.capabilities.os}</span><span className="platform-arch">{worker.capabilities.arch}</span></td>
-          <td><div className="resource-line"><Cpu size={13} /> {worker.capabilities.cpus} CPU <span className="resource-divider">·</span> {formatMemory(worker.capabilities.memory_bytes)}</div></td>
+          <td>
+            <div className="resource-line"><Cpu size={13} /> {worker.capabilities.cpus} CPU <span className="resource-divider">·</span> {formatMemory(worker.capabilities.memory_bytes)}</div>
+            <div className="resource-line"><Microchip size={13} /> GPU {worker.gpu_percent == null ? '—' : `${worker.gpu_percent.toFixed(0)}%`}</div>
+          </td>
           <td><span className="capacity-value">{jobsByWorker.get(worker.id) ?? 0}<span> / {worker.max_jobs}</span></span></td>
           <td onClick={(event) => event.stopPropagation()}><WorkerUpdate worker={worker} activeJobs={jobsByWorker.get(worker.id) ?? 0} /></td>
           <td className="time-cell"><Connection worker={worker} /></td>

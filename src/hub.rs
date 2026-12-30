@@ -76,6 +76,7 @@ fn lock(state: &Shared) -> ApiResult<MutexGuard<'_, Store>> {
 
 struct Session {
     id: Uuid,
+    gpu: Option<(u64, f64)>,
     tx: mpsc::UnboundedSender<HubMessage>,
     /// The scoped token the worker authenticated with, so revoking it closes the session.
     token: Option<String>,
@@ -233,10 +234,14 @@ impl Store {
             CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS metrics (worker TEXT NOT NULL, at INTEGER NOT NULL, cpu REAL NOT NULL, memory_used INTEGER NOT NULL, memory_total INTEGER NOT NULL, load REAL NOT NULL, disk REAL NOT NULL, PRIMARY KEY(worker, at)) WITHOUT ROWID;")?;
         // Existing history has no byte counts; zero keeps those samples explicitly unknown.
-        for column in ["disk_used", "disk_total"] {
+        for (column, kind) in [
+            ("disk_used", "INTEGER NOT NULL DEFAULT 0"),
+            ("disk_total", "INTEGER NOT NULL DEFAULT 0"),
+            ("gpu", "REAL"),
+        ] {
             if !db.prepare("SELECT name FROM pragma_table_info('metrics') WHERE name=?1")?
                 .exists([column])? {
-                db.execute(&format!("ALTER TABLE metrics ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"), [])?;
+                db.execute(&format!("ALTER TABLE metrics ADD COLUMN {column} {kind}"), [])?;
             }
         }
         // 끝난 작업은 다시 쓰지 않으므로 그대로 둔다. 전체를 옮기면 큰 DB에서 시작이 몇 분씩 걸린다.
@@ -510,7 +515,7 @@ impl Store {
         let step = (range / 300).max(15) as i64;
         let mut statement = self.db.prepare(
             "SELECT at/?3*?3, avg(cpu), avg(memory_used), max(memory_total), avg(load), avg(disk),
-                    coalesce(avg(CASE WHEN disk_total>0 THEN disk_used END), 0), max(disk_total)
+                    coalesce(avg(CASE WHEN disk_total>0 THEN disk_used END), 0), max(disk_total), avg(gpu)
              FROM metrics WHERE worker=?1 AND at>=?2 GROUP BY at/?3 ORDER BY 1",
         )?;
         let rows = statement.query_map(params![worker, (now() - range) as i64, step], |r| {
@@ -524,6 +529,7 @@ impl Store {
                 disk_percent: r.get(5)?,
                 disk_used: r.get::<_, f64>(6)? as u64,
                 disk_total: r.get::<_, i64>(7)? as u64,
+                gpu_percent: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1522,6 +1528,7 @@ impl Store {
             id.clone(),
             Session {
                 id: session,
+                gpu: None,
                 tx,
                 token: principal.token_id.clone(),
                 reconciling: incremental,
@@ -1535,6 +1542,7 @@ impl Store {
             paused: settings.paused,
             online: true,
             last_seen: now(),
+            gpu_percent: None,
             version,
             updating,
             update_error,
@@ -1715,13 +1723,15 @@ impl Store {
             WorkerMessage::Heartbeat => {}
             WorkerMessage::Metrics { metrics: m } => {
                 let at = now() as i64;
+                let gpu = m.gpu_percent.filter(|v| (0.0..=100.0).contains(v));
+                self.sessions.get_mut(worker).unwrap().gpu = gpu.map(|v| (at as u64, v));
                 self.cpu_samples.insert(worker.into(), CpuObservation {
                     at: at as u64,
                     percent: (m.cpu_valid == Some(true) && m.cpu_percent.is_finite() && (0.0..=100.0).contains(&m.cpu_percent)).then_some(m.cpu_percent),
                 });
                 self.db.execute(
-                    "INSERT OR REPLACE INTO metrics(worker,at,cpu,memory_used,memory_total,load,disk,disk_used,disk_total) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                    params![worker, at, m.cpu_percent, m.memory_used as i64, m.memory_total as i64, m.load, m.disk_percent, m.disk_used as i64, m.disk_total as i64],
+                    "INSERT OR REPLACE INTO metrics(worker,at,cpu,memory_used,memory_total,load,disk,disk_used,disk_total,gpu) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    params![worker, at, m.cpu_percent, m.memory_used as i64, m.memory_total as i64, m.load, m.disk_percent, m.disk_used as i64, m.disk_total as i64, gpu],
                 )?;
                 self.db.execute(
                     "DELETE FROM metrics WHERE worker=?1 AND at<?2",
@@ -2234,7 +2244,15 @@ async fn audit(
     ))
 }
 async fn workers(State(state): State<Shared>) -> ApiResult<Json<Vec<WorkerInfo>>> {
-    Ok(Json(lock(&state)?.workers()?))
+    let store = lock(&state)?;
+    let mut workers = store.workers()?;
+    let time = now();
+    for worker in &mut workers {
+        worker.gpu_percent = store.sessions.get(&worker.id).and_then(|s| s.gpu)
+            .filter(|(at, _)| time >= *at && time - at <= 60)
+            .map(|(_, percent)| percent);
+    }
+    Ok(Json(workers))
 }
 #[derive(Deserialize)]
 struct MetricsQuery {
@@ -4497,6 +4515,7 @@ mod tests {
             paused: false,
             online: true,
             last_seen: now(),
+            gpu_percent: None,
             version: String::new(),
             updating: None,
             update_error: None,
@@ -4522,14 +4541,14 @@ mod tests {
             .db
             .execute("INSERT INTO metrics(worker,at,cpu,memory_used,memory_total,load,disk) VALUES('one',?1,1,1,1,1,1)", [old])
             .unwrap();
-        let metrics = WorkerMetrics { cpu_percent: 40.0, memory_used: 2, memory_total: 8, disk_percent: 50.0, disk_used: 40, disk_total: 80, ..Default::default() };
+        let metrics = WorkerMetrics { cpu_percent: 40.0, gpu_percent: Some(0.0), memory_used: 2, memory_total: 8, disk_percent: 50.0, disk_used: 40, disk_total: 80, ..Default::default() };
         store.receive("one", session, WorkerMessage::Metrics { metrics }).unwrap();
         let total: i64 = store.db.query_row("SELECT count(*) FROM metrics", [], |r| r.get(0)).unwrap();
         assert_eq!(total, 1, "samples older than the retention are deleted");
         // Two samples inside one 15 s bucket average into one point.
         let bucket = (now() as i64 - 600) / 15 * 15;
         for (offset, cpu, used) in [(1, 10.0, 20), (2, 30.0, 40)] {
-            store.db.execute("INSERT INTO metrics VALUES('one',?1,?2,2,8,0,50,?3,80)", params![bucket + offset, cpu, used]).unwrap();
+            store.db.execute("INSERT INTO metrics(worker,at,cpu,memory_used,memory_total,load,disk,disk_used,disk_total,gpu) VALUES('one',?1,?2,2,8,0,50,?3,80,?3)", params![bucket + offset, cpu, used]).unwrap();
         }
         // An older worker in the same bucket must not dilute known byte counts.
         store.db.execute("INSERT INTO metrics(worker,at,cpu,memory_used,memory_total,load,disk) VALUES('one',?1,20,2,8,0,50)", [bucket + 3]).unwrap();
@@ -4537,6 +4556,7 @@ mod tests {
         assert_eq!(samples.len(), 2);
         assert_eq!((samples[0].disk_used, samples[0].disk_total), (30, 80));
         assert_eq!((samples[1].disk_used, samples[1].disk_total), (40, 80));
+        assert_eq!((samples[0].gpu_percent, samples[1].gpu_percent), (Some(30.0), Some(0.0)));
         assert_eq!((samples[0].at as i64, samples[0].cpu_percent), (bucket, 20.0));
         assert_eq!((samples[1].cpu_percent, samples[1].memory_total), (40.0, 8));
         store.delete_worker("one").unwrap();
@@ -4555,7 +4575,37 @@ mod tests {
             assert_eq!(samples.len(), 1);
             assert_eq!((samples[0].memory_used, samples[0].memory_total, samples[0].disk_percent), (2, 8, 25.0));
             assert_eq!((samples[0].disk_used, samples[0].disk_total), (0, 0));
+            assert_eq!(samples[0].gpu_percent, None);
         }
+    }
+    #[tokio::test]
+    async fn worker_list_reports_only_fresh_valid_gpu_samples_from_this_connection() {
+        let (_dir, mut store) = test_store();
+        let (session, _rx) = worker(&mut store, "one");
+        let state = Arc::new(Mutex::new(store));
+        let latest = || async { workers(State(state.clone())).await.unwrap().0[0].gpu_percent };
+        let send = |percent| {
+            let metrics = WorkerMetrics { gpu_percent: percent, ..Default::default() };
+            state.lock().unwrap().receive("one", session, WorkerMessage::Metrics { metrics }).unwrap();
+        };
+        assert_eq!(latest().await, None);
+        send(Some(0.0));
+        assert_eq!(latest().await, Some(0.0));
+        send(Some(101.0));
+        assert_eq!(latest().await, None);
+        let stored: Option<f64> = state.lock().unwrap().db.query_row(
+            "SELECT gpu FROM metrics WHERE worker='one' ORDER BY at DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(stored, None);
+        send(Some(75.0));
+        state.lock().unwrap().sessions.get_mut("one").unwrap().gpu = Some((now() - 61, 75.0));
+        assert_eq!(latest().await, None);
+        send(Some(44.5));
+        assert_eq!(latest().await, Some(44.5));
+        state.lock().unwrap().disconnect("one", session).unwrap();
+        assert_eq!(latest().await, None);
     }
     #[test]
     fn worker_requirement_selects_only_that_worker() {
@@ -4566,6 +4616,7 @@ mod tests {
             paused: false,
             online: true,
             last_seen: now(),
+            gpu_percent: None,
             version: String::new(),
             updating: None,
             update_error: None,

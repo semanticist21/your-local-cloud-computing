@@ -319,6 +319,9 @@ pub struct WorkerInfo {
     pub paused: bool,
     pub online: bool,
     pub last_seen: u64,
+    /// Most recent GPU measurement on this connection, omitted when unavailable or stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_percent: Option<f64>,
     /// The worker binary's `ylcc --version`, empty for workers older than 0.4.6.
     #[serde(default)]
     pub version: String,
@@ -438,6 +441,9 @@ pub struct WorkerMetrics {
     pub cpu_percent: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_valid: Option<bool>,
+    /// Utilization of the busiest reporting GPU, including a genuine idle reading of 0%.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_percent: Option<f64>,
     pub memory_used: u64,
     pub memory_total: u64,
     /// One-minute load average; 0 where the OS has none (Windows).
@@ -717,11 +723,12 @@ mod tests {
         );
     }
     #[test]
-    fn older_worker_metrics_have_unknown_disk_bytes() {
+    fn older_worker_metrics_have_unknown_disk_bytes_and_gpu() {
         let metrics: WorkerMetrics = serde_json::from_value(serde_json::json!({
             "cpu_percent":10, "memory_used":2, "memory_total":8, "load":1, "disk_percent":25
         })).unwrap();
         assert_eq!((metrics.disk_used, metrics.disk_total), (0, 0));
+        assert_eq!(metrics.gpu_percent, None);
     }
     #[test]
     fn priorities_are_bounded_and_old_records_default_to_normal() {

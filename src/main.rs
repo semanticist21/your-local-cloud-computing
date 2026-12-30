@@ -56,7 +56,7 @@ enum Commands {
         /// Command policy YAML; without it the worker runs every job it is assigned.
         #[arg(long)]
         policy: Option<PathBuf>,
-        /// Do not report CPU, memory, load and disk usage to the Hub.
+        /// Do not report CPU, GPU, memory, load and disk usage to the Hub.
         #[arg(long)]
         no_metrics: bool,
     },
@@ -1973,7 +1973,7 @@ mod tests {
             let hub = format!("http://{}", listener.local_addr().unwrap());
             let worker = WorkerInfo {
                 id: "one".into(), capabilities: Capabilities::default(), max_jobs: 1,
-                paused, online: true, last_seen: 0, version: "0.5.8".into(), updating: None, update_error: None,
+                paused, online: true, last_seen: 0, gpu_percent: None, version: "0.5.8".into(), updating: None, update_error: None,
             };
             let updated = WorkerInfo { version: "0.5.9".into(), ..worker.clone() };
             let controls = Arc::new(std::sync::Mutex::new(Vec::new()));

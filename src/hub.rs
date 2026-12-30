@@ -1,3 +1,4 @@
+mod dashboard;
 mod hosts;
 use hosts::{CpuGate, CpuObservation};
 use crate::model::*;
@@ -106,6 +107,7 @@ struct Store {
     sessions: HashMap<String, Session>,
     /// Active scoped tokens by SHA-256 of their secret.
     tokens: HashMap<String, TokenInfo>,
+    dashboard_access: HashMap<String, dashboard::Access>,
     /// When each token's `last_used_at` was last written, to bound writes from polling clients.
     token_used: HashMap<String, u64>,
     /// Hourly worker audit budget per actor: window start, events written, suppression noted.
@@ -231,6 +233,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS environment_status (worker TEXT NOT NULL, environment TEXT NOT NULL, revision TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(worker, environment, revision));
             CREATE TABLE IF NOT EXISTS logs (job TEXT NOT NULL, attempt TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(job, attempt, seq));
             CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS dashboard_sessions (hash TEXT PRIMARY KEY, password_hash TEXT NOT NULL, expires_at INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS metrics (worker TEXT NOT NULL, at INTEGER NOT NULL, cpu REAL NOT NULL, memory_used INTEGER NOT NULL, memory_total INTEGER NOT NULL, load REAL NOT NULL, disk REAL NOT NULL, PRIMARY KEY(worker, at)) WITHOUT ROWID;")?;
         // Existing history has no byte counts; zero keeps those samples explicitly unknown.
@@ -262,6 +265,7 @@ impl Store {
             token,
             sessions: HashMap::new(),
             tokens: HashMap::new(),
+            dashboard_access: HashMap::new(),
             token_used: HashMap::new(),
             worker_audit: HashMap::new(),
             connect_seen: HashMap::new(),
@@ -564,7 +568,14 @@ impl Store {
         {
             return Some(pool_principal());
         }
-        let hash = token_hash(bearer);
+        let mut hash = token_hash(bearer);
+        if bearer.starts_with(dashboard::ACCESS_PREFIX) {
+            let access = self.dashboard_access.get(&hash)?;
+            if access.expires_at <= now() {
+                return None;
+            }
+            hash = access.password_hash.clone();
+        }
         let info = self.tokens.get_mut(&hash)?;
         let principal = Principal {
             name: info.name.clone(),
@@ -673,6 +684,10 @@ impl Store {
             )
             .map_err(anyhow::Error::from)?;
         self.tokens.retain(|_, token| token.id != id);
+        if id == dashboard::PASSWORD_ID {
+            self.dashboard_access.clear();
+            self.db.execute("DELETE FROM dashboard_sessions", []).map_err(anyhow::Error::from)?;
+        }
         self.token_used.remove(id);
         self.worker_audit.remove(id);
         let sessions: Vec<(String, Uuid)> = self
@@ -697,11 +712,10 @@ impl Store {
             return Err(invalid("this password collides with an existing credential; choose another"));
         }
         let tx = self.db.transaction().map_err(anyhow::Error::from)?;
-        tx.execute("DELETE FROM tokens WHERE id=?1", params!["dashboard-password"])
-            .map_err(anyhow::Error::from)?;
+        dashboard::remove_password(&tx)?;
         let info = TokenInfo {
-            id: "dashboard-password".into(),
-            name: "dashboard-password".into(),
+            id: dashboard::PASSWORD_ID.into(),
+            name: dashboard::PASSWORD_ID.into(),
             role: Role::Admin,
             worker_id: None,
             created_at: now(),
@@ -714,26 +728,27 @@ impl Store {
             params![info.id, hash, encode(&info)?],
         ).map_err(anyhow::Error::from)?;
         tx.commit().map_err(anyhow::Error::from)?;
-        self.tokens.retain(|_, token| token.id != "dashboard-password");
-        self.token_used.remove("dashboard-password");
+        self.dashboard_access.clear();
+        self.tokens.retain(|_, token| token.id != dashboard::PASSWORD_ID);
+        self.token_used.remove(dashboard::PASSWORD_ID);
         self.tokens.insert(hash, info.clone());
-        self.record(by, "dashboard_password.set", "dashboard-password", None);
+        self.record(by, "dashboard_password.set", dashboard::PASSWORD_ID, None);
         Ok(())
     }
 
     fn delete_dashboard_password(&mut self, by: &Principal) -> ApiResult<()> {
         let tx = self.db.transaction().map_err(anyhow::Error::from)?;
-        tx.execute("DELETE FROM tokens WHERE id=?1", params!["dashboard-password"])
-            .map_err(anyhow::Error::from)?;
+        dashboard::remove_password(&tx)?;
         tx.commit().map_err(anyhow::Error::from)?;
-        self.tokens.retain(|_, token| token.id != "dashboard-password");
-        self.token_used.remove("dashboard-password");
-        self.record(by, "dashboard_password.delete", "dashboard-password", None);
+        self.dashboard_access.clear();
+        self.tokens.retain(|_, token| token.id != dashboard::PASSWORD_ID);
+        self.token_used.remove(dashboard::PASSWORD_ID);
+        self.record(by, "dashboard_password.delete", dashboard::PASSWORD_ID, None);
         Ok(())
     }
 
     fn has_dashboard_password(&self) -> bool {
-        self.tokens.values().any(|t| t.id == "dashboard-password")
+        self.tokens.values().any(|t| t.id == dashboard::PASSWORD_ID)
     }
     fn audit(
         &mut self,
@@ -2019,8 +2034,8 @@ pub async fn run(listen: String, data_dir: PathBuf, token_file: PathBuf) -> Resu
 }
 fn router(state: Shared) -> Router {
     let limits = state.lock().unwrap().limits;
-    // Every /v1 route belongs to exactly one role group; a route outside these groups would be
-    // unauthenticated, so add new routes to the narrowest group that fits.
+    // Session exchange authenticates the original password or the refresh cookie plus its
+    // browser nonce. Every other /v1 route belongs to exactly one Bearer role group.
     let admin = Router::new()
         .route("/v1/hosts/{id}", put(hosts::set_host).delete(hosts::delete_host))
         .route("/v1/workers/{id}", axum::routing::delete(delete_worker))
@@ -2076,6 +2091,7 @@ fn router(state: Shared) -> Router {
                 }))
             }),
         )
+        .merge(dashboard::routes())
         .merge(protected)
         .layer(DefaultBodyLimit::max(limits.http_json))
         .with_state(state)
@@ -2161,7 +2177,17 @@ async fn authorize(
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "))
-            .and_then(|value| store.resolve(value))
+            .and_then(|value| {
+                let principal = store.resolve(value)?;
+                // A user-supplied pool token can also start with the access-token prefix.
+                if request.uri().path() == "/v1/worker/ws"
+                    && principal.token_id.as_deref() == Some(dashboard::PASSWORD_ID)
+                    && value.starts_with(dashboard::ACCESS_PREFIX)
+                {
+                    return None;
+                }
+                Some(principal)
+            })
     };
     let Some(principal) = principal else {
         return ApiError(
@@ -5067,6 +5093,134 @@ mod tests {
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    #[tokio::test]
+    async fn worker_socket_accepts_a_pool_token_with_the_dashboard_access_prefix() {
+        let (_dir, mut store) = test_store();
+        let token = "ylcc_access_example_pool_token";
+        store.token = token.into();
+        let app = router(Arc::new(Mutex::new(store)));
+        let (status, _) = call(&app, "GET", "/v1/worker/ws", Some(token), "").await;
+        // Authentication succeeds and the WebSocket extractor rejects the missing upgrade.
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn password_session_survives_restart_and_revokes_only_its_own_access_on_logout() {
+        use tower::ServiceExt;
+        let (dir, mut store) = test_store();
+        let digest = "a".repeat(64);
+        store.set_dashboard_password(&digest, &pool_principal()).unwrap();
+        let state = Arc::new(Mutex::new(store));
+        let app = router(state.clone());
+        let path = "/v1/dashboard-session";
+        let who = "/v1/whoami";
+        let exchange = |method: &str, id: &str, cookie: &str| {
+            let request = axum::http::Request::builder().method(method).uri(path)
+                .header("x-ylcc-session", id).header(header::COOKIE, cookie)
+                .body(Body::empty()).unwrap();
+            app.clone().oneshot(request)
+        };
+        let sign_in = || {
+            let request = axum::http::Request::post(path)
+                .header(header::AUTHORIZATION, format!("Bearer {digest}"))
+                .header(header::ORIGIN, "https://example.org")
+                .body(Body::empty()).unwrap();
+            app.clone().oneshot(request)
+        };
+        let body = |r: Response| async move {
+            let bytes = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        for bad in [None, Some("test-token-long-enough"), Some("incorrect")] {
+            assert_eq!(call(&app, "POST", path, bad, "").await.0, StatusCode::UNAUTHORIZED);
+        }
+        let login = sign_in().await.unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        assert_eq!(login.headers()[header::CACHE_CONTROL], "no-store");
+        let cookie = login.headers()[header::SET_COOKIE].to_str().unwrap().to_owned();
+        for part in ["HttpOnly", "Secure", "SameSite=Strict", "Path=/v1/dashboard-session", "Max-Age=31536000"] {
+            assert!(cookie.contains(part), "{part}");
+        }
+        let cookie = cookie.split(';').next().unwrap();
+        let login = body(login).await;
+        let id = login["id"].as_str().unwrap();
+        let access = login["access_token"].as_str().unwrap();
+        assert_eq!(login["expires_in"], 900);
+        assert!(!login.to_string().contains(cookie.split_once('=').unwrap().1));
+        let (status, principal) = call(&app, "GET", who, Some(access), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(principal["name"], "dashboard-password");
+        for (method, url) in [("POST", path), ("GET", "/v1/worker/ws")] {
+            assert_eq!(call(&app, method, url, Some(access), "").await.0, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(call(&app, "GET", who, Some(cookie.split_once('=').unwrap().1), "").await.0, StatusCode::UNAUTHORIZED);
+        for (nonce, value) in [("", cookie), (id, ""), ("00000000000000000000000000000000", cookie)] {
+            assert_eq!(exchange("PUT", nonce, value).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        }
+        {
+            let mut store = state.lock().unwrap();
+            store.dashboard_access.get_mut(&token_hash(access)).unwrap().expires_at = now();
+            store.db.execute("UPDATE dashboard_sessions SET expires_at=?1", [now() + 60]).unwrap();
+        }
+        assert_eq!(call(&app, "GET", who, Some(access), "").await.0, StatusCode::UNAUTHORIZED);
+        let renewed = exchange("PUT", id, cookie).await.unwrap();
+        assert_eq!(renewed.status(), StatusCode::OK);
+        assert!(renewed.headers()[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=31536000"));
+        let expiry: u64 = state.lock().unwrap().db.query_row("SELECT expires_at FROM dashboard_sessions", [], |row| row.get(0)).unwrap();
+        assert!(expiry > now() + 364 * 86400);
+        *state.lock().unwrap() = Store::open(dir.path().into(), "test-token-long-enough".into()).unwrap();
+        let tab1 = body(exchange("PUT", id, cookie).await.unwrap()).await;
+        let tab2 = body(exchange("PUT", id, cookie).await.unwrap()).await;
+        let other = body(sign_in().await.unwrap()).await;
+        for tab in [&tab1, &tab2, &other] {
+            assert_eq!(call(&app, "GET", who, tab["access_token"].as_str(), "").await.0, StatusCode::OK);
+        }
+        let logout = exchange("DELETE", id, cookie).await.unwrap();
+        assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+        assert!(logout.headers()[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0;"));
+        for tab in [&tab1, &tab2] {
+            assert_eq!(call(&app, "GET", who, tab["access_token"].as_str(), "").await.0, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(exchange("PUT", id, cookie).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "GET", who, other["access_token"].as_str(), "").await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn password_change_removal_revocation_and_inactivity_end_refresh() {
+        use tower::ServiceExt;
+        for reason in ["change", "delete", "revoke", "expire"] {
+            let (_dir, mut store) = test_store();
+            let digest = "a".repeat(64);
+            let admin = pool_principal();
+            store.set_dashboard_password(&digest, &admin).unwrap();
+            let state = Arc::new(Mutex::new(store));
+            let app = router(state.clone());
+            let path = "/v1/dashboard-session";
+            let request = axum::http::Request::post(path).header(header::AUTHORIZATION, format!("Bearer {digest}"))
+                .body(Body::empty()).unwrap();
+            let login = app.clone().oneshot(request).await.unwrap();
+            let cookie = login.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_string();
+            let bytes = axum::body::to_bytes(login.into_body(), 4096).await.unwrap();
+            let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            {
+                let mut store = state.lock().unwrap();
+                match reason {
+                    "change" => store.set_dashboard_password(&"b".repeat(64), &admin).unwrap(),
+                    "delete" => store.delete_dashboard_password(&admin).unwrap(),
+                    "revoke" => {store.revoke_token(dashboard::PASSWORD_ID, &admin).unwrap();}
+                    _ => {store.db.execute("UPDATE dashboard_sessions SET expires_at=?1", [now()]).unwrap();}
+                }
+                if reason != "expire" {
+                    store.set_dashboard_password(&digest, &admin).unwrap();
+                    assert!(store.resolve(data["access_token"].as_str().unwrap()).is_none());
+                }
+            }
+            let request = axum::http::Request::put(path).header("x-ylcc-session", data["id"].as_str().unwrap())
+                .header(header::COOKIE, cookie).body(Body::empty()).unwrap();
+            assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::UNAUTHORIZED, "{reason}");
+        }
     }
 
     #[tokio::test]

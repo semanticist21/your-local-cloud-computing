@@ -36,17 +36,14 @@ import {
 } from 'lucide-react'
 import { Badge, Button } from './components/ui'
 import { HostEditor, HostStatus } from './components/HostSettings'
+import { AuthError, hashPassword, signedIn, signIn, signOut } from './lib/session'
 
 // Recharts loads only when a worker page is opened.
 const WorkerMetricsCharts = lazy(() => import('./components/WorkerMetrics'))
 import {
-  AuthError,
   auditQuery,
-  clearToken,
   del,
-  storeSessionToken,
   dashboardPasswordStatus,
-  hashPassword,
   post,
   pollMs,
   ForbiddenError,
@@ -61,9 +58,7 @@ import {
   jobQuery,
   jobListQuery,
   jobsHistoryQuery,
-  readToken,
   snapshotQuery,
-  storeToken,
   tokensQuery,
   useNow,
   whoamiQuery,
@@ -129,26 +124,24 @@ declare module '@tanstack/react-router' {
 
 function App() {
   const queryClient = useQueryClient()
-  const [token, setToken] = useState(readToken)
+  const [connected, setConnected] = useState(signedIn)
   const [authError, setAuthError] = useState('')
   const [router] = useState(createAppRouter)
 
   const disconnect = useCallback((message = '') => {
-    clearToken()
+    signOut()
     queryClient.clear()
-    setToken('')
+    setConnected(false)
     setAuthError(message)
   }, [queryClient])
 
-  if (!token) {
+  if (!connected) {
     return (
       <ConnectScreen
         error={authError}
-        onConnect={(next, persist) => {
-          if (persist) storeToken(next)
-          else storeSessionToken(next)
+        onConnect={() => {
           setAuthError('')
-          setToken(next)
+          setConnected(true)
         }}
       />
     )
@@ -161,36 +154,25 @@ const isInsecureRemote = () =>
 
 const signInMethodKey = 'ylcc-dashboard-sign-in-method'
 
-function ConnectScreen({ error, onConnect }: { error: string; onConnect: (token: string, persist?: boolean) => void }) {
+function ConnectScreen({ error, onConnect }: { error: string; onConnect: () => void }) {
   const [usePassword, setUsePassword] = useState(() => localStorage.getItem(signInMethodKey) === 'password')
   const [token, setToken] = useState('')
   const [localError, setLocalError] = useState('')
+  const [busy, setBusy] = useState(false)
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     const value = token.trim()
-    if (!value) return
+    if (!value || busy) return
     setLocalError('')
-    let credential = value
-    if (usePassword) {
-      try {
-        credential = await hashPassword(value)
-      } catch (error) {
-        setLocalError(error instanceof Error ? error.message : 'Could not hash password.')
-        return
-      }
-    }
+    setBusy(true)
     try {
-      const response = await fetch('/v1/whoami', {
-        headers: { Authorization: `Bearer ${credential}` },
-        cache: 'no-store',
-      })
-      if (response.ok) {
-        onConnect(credential, !usePassword)
-        return
-      }
-      setLocalError(usePassword ? 'That password was rejected.' : 'That token was rejected.')
-    } catch {
-      setLocalError('Could not reach the Hub.')
+      await signIn(value, usePassword)
+      onConnect()
+    } catch (error) {
+      if (error instanceof AuthError) setLocalError(usePassword ? 'That password was rejected.' : 'That token was rejected.')
+      else setLocalError(error instanceof Error ? error.message : 'Could not reach the Hub.')
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -204,7 +186,7 @@ function ConnectScreen({ error, onConnect }: { error: string; onConnect: (token:
         <div className="endpoint-field"><span className="online-dot" />{window.location.origin}</div>
         <form onSubmit={submit} className="connect-form">
           <label htmlFor="credential-type">Sign in with</label>
-          <select id="credential-type" className="field" value={usePassword ? 'password' : 'token'} onChange={(event) => {
+          <select id="credential-type" disabled={busy} className="field" value={usePassword ? 'password' : 'token'} onChange={(event) => {
             const method = event.target.value
             localStorage.setItem(signInMethodKey, method)
             setUsePassword(method === 'password')
@@ -217,6 +199,7 @@ function ConnectScreen({ error, onConnect }: { error: string; onConnect: (token:
           <label htmlFor="pool-token">{usePassword ? 'Dashboard password' : 'Hub token'}</label>
           <input
             id="pool-token"
+            disabled={busy}
             type="password"
             autoComplete={usePassword ? 'current-password' : 'off'}
             autoFocus
@@ -227,7 +210,7 @@ function ConnectScreen({ error, onConnect }: { error: string; onConnect: (token:
           {error && <p className="form-error" role="alert">{error}</p>}
           {localError && <p className="form-error" role="alert">{localError}</p>}
           {isInsecureRemote() && <p className="form-warning"><LockKeyhole size={14} /> HTTP is not encrypted. Connect over a trusted private network or HTTPS.</p>}
-          <Button className="connect-submit" type="submit" disabled={!token.trim()}>
+          <Button className="connect-submit" type="submit" disabled={busy || !token.trim()}>
             Connect to Hub <Check size={16} />
           </Button>
         </form>
@@ -249,7 +232,10 @@ function Shell() {
   const principal = whoami.data
   const workerToken = principal?.role === 'worker'
   // Resolve the role first so a worker token gets an explanation instead of a generic error.
-  const snapshot = useQuery({ ...snapshotQuery, enabled: !whoami.isPending && !workerToken })
+  const snapshot = useQuery({
+    ...snapshotQuery,
+    enabled: !whoami.isPending && !(whoami.error instanceof AuthError) && !workerToken,
+  })
   const now = useNow()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const [section = '', detail] = pathname.split('/').filter(Boolean)
@@ -303,7 +289,7 @@ function Shell() {
           </div>
           <button className="account-button" onClick={() => disconnect()}>
             <span className="account-avatar">{(principal?.name ?? 'Y').slice(0, 1).toUpperCase()}</span>
-            <span className="account-copy"><strong>{principal ? `${principal.name} · ${roleLabels[principal.role]}` : 'Hub session'}</strong><small>Disconnect and clear token</small></span>
+            <span className="account-copy"><strong>{principal ? `${principal.name} · ${roleLabels[principal.role]}` : 'Hub session'}</strong><small>Disconnect and clear sign-in</small></span>
             <LogOut size={15} aria-hidden="true" />
           </button>
         </div>

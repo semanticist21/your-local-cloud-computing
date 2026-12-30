@@ -5,7 +5,8 @@ import { InfiniteQueryObserver, QueryClient } from '@tanstack/react-query'
 // The API module's shared clock and token lookup need only these browser interfaces.
 Object.defineProperties(globalThis, {
   window: { value: { setInterval: () => 0 }, configurable: true },
-  sessionStorage: { value: { getItem: () => 'fixture' }, configurable: true },
+  localStorage: { value: { getItem: (key: string) => key === 'ylcc-dashboard-token' ? 'fixture' : null }, configurable: true },
+  sessionStorage: { value: { getItem: () => null, removeItem: () => {} }, configurable: true },
 })
 const { jobsHistoryQuery, jobListQuery, jobQuery, snapshotQuery, latestReleaseQuery, post, workerUpdateProgress } = await import('../src/lib/api.ts')
 

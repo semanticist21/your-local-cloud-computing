@@ -1,5 +1,6 @@
 import { infiniteQueryOptions, keepPreviousData, queryOptions } from '@tanstack/react-query'
 import { useSyncExternalStore } from 'react'
+import { AuthError, authorizedFetch } from './session.ts'
 
 export type Capabilities = {
   os: string
@@ -167,62 +168,11 @@ export type Snapshot = {
   environmentStatuses: EnvironmentStatus[]
 }
 
-const tokenKey = 'ylcc-dashboard-token'
-
-// Persist across browser sessions on this device: the user explicitly prefers a saved
-// login over re-pasting the pool token. Clearing on disconnect removes it.
-export const readToken = () => sessionStorage.getItem(tokenKey) ?? localStorage.getItem(tokenKey) ?? ''
-export const storeToken = (token: string) => {
-  localStorage.setItem(tokenKey, token)
-  sessionStorage.removeItem(tokenKey)
-}
-export const clearToken = () => {
-  localStorage.removeItem(tokenKey)
-  sessionStorage.removeItem(tokenKey)
-}
-
-export const storeSessionToken = (token: string) => {
-  sessionStorage.setItem(tokenKey, token)
-  localStorage.removeItem(tokenKey)
-}
-
-/** Hashes a user-chosen password in the browser so the raw password is not sent in transit. */
-export async function hashPassword(value: string): Promise<string> {
-  if (!(typeof crypto !== 'undefined' && crypto.subtle)) {
-    throw new Error('Password login requires a secure browser context.')
-  }
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
-  return Array.from(new Uint8Array(digest))
-    .map((byte) => byte.toString(16).padStart(2, '0'))
-    .join('')
-}
-
-
-/** Moves a `#token=...` handoff from `ylcc dashboard` into sessionStorage and strips it from the URL. */
-export function consumeHashToken() {
-  const hashToken = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('token')
-  if (!hashToken) return
-  storeToken(hashToken)
-  window.history.replaceState(null, '', window.location.pathname + window.location.search)
-}
-
-export class AuthError extends Error {
-  constructor() {
-    super('This token or password was rejected. Enter the Hub token or dashboard password.')
-  }
-}
-
 /** A valid token whose role cannot read this endpoint; the session stays connected. */
 export class ForbiddenError extends Error {}
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers)
-  headers.set('Authorization', `Bearer ${readToken()}`)
-  const response = await fetch(path, {
-    ...init,
-    headers,
-    cache: 'no-store',
-  })
+  const response = await authorizedFetch(path, init)
   if (!response.ok) {
     if (response.status === 401) throw new AuthError()
     if (response.status === 403) {

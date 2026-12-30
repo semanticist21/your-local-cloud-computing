@@ -20,6 +20,12 @@ The token file the Hub was started with (`ylcc init`) is the admin **pool** toke
 
 An unknown or revoked token gets `401`; a role that may not perform the action gets `403`. A worker token cannot pause its own worker. Cancelling or reprioritizing another person's job is allowed for requesters and recorded in the audit log.
 
+## Dashboard sign-in
+
+A dashboard password grants admin access. Use HTTPS or localhost. A successful password sign-in sets an HttpOnly, SameSite=Strict refresh cookie and saves a matching session ID in this browser. The dashboard keeps a 15-minute access token in memory. Reopening or continuing to use the dashboard renews the session for 365 days. Idle sessions expire. Browser settings that clear site data can end a session earlier.
+
+Disconnect on a shared computer to clear this browser's sign-in. Changing, deleting or revoking the password invalidates all its sessions. A Hub or requester token entered directly or supplied by `ylcc dashboard` stays in local storage until disconnected or rejected and does not use the password refresh flow.
+
 ## Tokens
 
 Upgrade the Hub first: an older Hub rejects scoped tokens with `401`. `tokens` and `audit` check the Hub's `/health` capabilities and say "upgrade the Hub first" when it lacks them.

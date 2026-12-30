@@ -46,6 +46,14 @@ struct Journal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     boot: Option<String>,
 }
+impl Journal {
+    fn clear_execution(&mut self) {
+        self.pid = None;
+        self.container = None;
+        self.runtime = None;
+        self.windows_job = None;
+    }
+}
 struct Attempt {
     dir: PathBuf,
     journal: Mutex<Journal>,
@@ -365,9 +373,23 @@ pub async fn run(
     }
 }
 
-/// Linux boot identity; other hosts keep the conservative unknown-after-restart rule.
+/// Changes with every host boot; `None` where the host does not tell.
 fn boot_id() -> Option<String> {
-    fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|id| id.trim().to_owned()).filter(|id| !id.is_empty())
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        #[cfg(not(target_os = "linux"))]
+        let id = {
+            #[cfg(windows)]
+            let (program, args) = ("reg.exe", ["query", r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters", "/v", "BootId"]);
+            #[cfg(not(windows))]
+            let (program, args) = ("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"]);
+            let output = std::process::Command::new(program).args(args).stdin(Stdio::null()).output().ok()?;
+            output.status.success().then(|| String::from_utf8_lossy(&output.stdout).split_whitespace().next_back().map(str::to_owned))??
+        };
+        Some(id.trim().to_owned()).filter(|id| !id.is_empty())
+    }).clone()
 }
 
 async fn load_state(state: &Arc<State>) -> Result<()> {
@@ -411,16 +433,22 @@ async fn load_state(state: &Arc<State>) -> Result<()> {
         }
         if journal.delivery.is_none() && !matches!(
             journal.report.state.as_str(),
-            "succeeded" | "failed" | "cancelled" | "unknown"
+            "succeeded" | "failed" | "cancelled"
         ) {
             if matches!((&journal.boot, boot_id()), (Some(then), Some(current)) if *then != current) {
                 // A host reboot ends every process; keeping the attempt unknown would hold its slot forever.
                 journal.report.state = "failed".into();
                 journal.report.error = Some("host rebooted before completion; the attempt did not finish".into());
-            } else {
+            } else if execution_absent(&journal).await.is_ok() {
+                journal.report.state = "failed".into();
+                journal.report.error = Some("worker restarted before completion; the command is no longer running".into());
+            } else if journal.report.state != "unknown" {
                 // A process can outlive its worker. A PID is not enough proof to reattach or kill it safely.
                 journal.report.state = "unknown".into();
                 journal.report.error = Some("worker restarted before completion; inspect the original process before resubmitting".into());
+            }
+            if journal.report.state == "failed" {
+                journal.clear_execution();
             }
             atomic_json(&path, &journal)?;
         }
@@ -1154,10 +1182,7 @@ fn accept(state: Arc<State>, job: Job, environment: Option<Environment>) -> Resu
                 .as_ref()
                 .is_err_and(|error| error.downcast_ref::<UncertainCleanup>().is_some());
             if !uncertain {
-                journal.pid = None;
-                journal.container = None;
-                journal.runtime = None;
-                journal.windows_job = None;
+                journal.clear_execution();
             }
             match result {
                 Ok((exit, outputs)) => {
@@ -1490,6 +1515,25 @@ fn cancel_delivery(state: &State, job_id: &str, attempt_id: &str) -> Result<bool
     Ok(true)
 }
 
+/// Succeeds only when the saved evidence proves that the command and its container are gone.
+async fn execution_absent(journal: &Journal) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let pgid = journal.pid.context("no process-group evidence was saved; fence the original execution before resolving this attempt")?;
+        ensure!(process_group_absent(pgid)?, "saved process group {pgid} still exists; inspect/fence the original execution and retry cancel (saved PIDs are never signalled after restart)");
+    }
+    #[cfg(windows)]
+    {
+        let name = journal.windows_job.as_deref().context("no Windows job evidence was saved; fence the original execution before resolving this attempt")?;
+        ensure!(windows::absent(name)?, "saved Windows job still has active processes; inspect/fence the original execution and retry cancel (saved PIDs are never signalled after restart)");
+    }
+    if let Some(name) = &journal.container {
+        let runtime = journal.runtime.as_deref().context("container runtime was not saved; inspect/fence the original container before resolving this attempt")?;
+        ensure!(container_absent(runtime, name).await?, "container {name} still exists; stop/remove the original container and retry cancel");
+    }
+    Ok(())
+}
+
 async fn request_cancel(state: &Arc<State>, job_id: &str, attempt_id: &str) -> Result<()> {
     if cancel_delivery(state, job_id, attempt_id)? { return Ok(()); }
     let attempt = {
@@ -1529,33 +1573,14 @@ async fn request_cancel(state: &Arc<State>, job_id: &str, attempt_id: &str) -> R
         });
         return Ok(());
     }
-    let evidence = async {
-        #[cfg(unix)]
-        {
-            let pgid = journal.pid.context("no process-group evidence was saved; fence the original execution before resolving this attempt")?;
-            ensure!(process_group_absent(pgid)?, "saved process group {pgid} still exists; inspect/fence the original execution and retry cancel (saved PIDs are never signalled after restart)");
-        }
-        #[cfg(windows)]
-        {
-            let name = journal.windows_job.as_deref().context("no Windows job evidence was saved; fence the original execution before resolving this attempt")?;
-            ensure!(windows::absent(name)?, "saved Windows job still has active processes; inspect/fence the original execution and retry cancel (saved PIDs are never signalled after restart)");
-        }
-        if let Some(name) = &journal.container {
-            let runtime = journal.runtime.as_deref().context("container runtime was not saved; inspect/fence the original container before resolving this attempt")?;
-            ensure!(container_absent(runtime, name).await?, "container {name} still exists; stop/remove the original container and retry cancel");
-        }
-        Ok::<_, anyhow::Error>(())
-    }.await;
+    let evidence = execution_absent(&journal).await;
     let report = attempt.update(|journal| match &evidence {
         Ok(()) => {
             journal.report.state = "cancelled".into();
             journal.report.error = Some(
                 "cancelled after confirming the original execution and container are absent".into(),
             );
-            journal.pid = None;
-            journal.container = None;
-            journal.runtime = None;
-            journal.windows_job = None;
+            journal.clear_execution();
         }
         Err(error) => {
             journal.report.state = "unknown".into();
@@ -4421,8 +4446,8 @@ mod tests {
         same.update(|journal| { journal.report.state = "running".into(); journal.boot = boot_id(); }).unwrap();
         load_state(&state).await.unwrap();
         let attempts = state.attempts.lock().unwrap();
-        let expected = if boot_id().is_some() { "failed" } else { "unknown" };
-        assert_eq!(attempts["rebooted"].report().state, expected);
+        assert!(boot_id().is_some());
+        assert_eq!(attempts["rebooted"].report().state, "failed");
         assert_eq!(attempts["same"].report().state, "unknown");
     }
     #[tokio::test]
@@ -4726,6 +4751,9 @@ mod tests {
         assert!(job.active().unwrap() > 0);
         stop_process(&mut child, &job, None).await.unwrap();
         drop(job);
+        let restarted = state_at(temp.path());
+        load_state(&restarted).await.unwrap();
+        assert_eq!(restarted.attempts.lock().unwrap()["attempt"].report().state, "failed");
         request_cancel(&state, "job", "attempt").await.unwrap();
         assert_eq!(
             state.attempts.lock().unwrap()["attempt"].report().state,
@@ -4884,7 +4912,35 @@ mod tests {
     }
     #[cfg(unix)]
     #[tokio::test]
-    async fn restarted_dead_attempt_can_be_cancelled_without_signalling_saved_pid() {
+    async fn restart_fails_an_attempt_whose_process_group_is_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "exit 0"]).process_group(0);
+        let mut child = command.spawn().unwrap();
+        let gone = child.id().unwrap();
+        child.wait().await.unwrap();
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]).process_group(0);
+        let mut child = command.spawn().unwrap();
+        let live = child.id().unwrap();
+        // "held" was already unknown when this worker version started.
+        for (id, pid, saved) in [("gone", gone, "running"), ("held", gone, "unknown"), ("live", live, "running")] {
+            attempt_at(temp.path(), id).update(|journal| {
+                journal.pid = Some(pid);
+                journal.boot = boot_id();
+                journal.report.state = saved.into();
+            }).unwrap();
+        }
+        let state = state_at(temp.path());
+        load_state(&state).await.unwrap();
+        let states = |id: &str| state.attempts.lock().unwrap()[id].report().state;
+        assert_eq!([states("gone"), states("held"), states("live")], ["failed", "failed", "unknown"]);
+        assert!(!process_group_absent(live).unwrap(), "a live command is never signalled");
+        stop_process(&mut child, live, None).await.unwrap();
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unknown_dead_attempt_can_be_cancelled_without_signalling_saved_pid() {
         let temp = tempfile::tempdir().unwrap();
         let state = state_at(temp.path());
         let attempt = attempt_at(temp.path(), "attempt");
@@ -4897,14 +4953,10 @@ mod tests {
         attempt
             .update(|journal| {
                 journal.pid = Some(pgid);
-                journal.report.state = "running".into();
+                journal.report.state = "unknown".into();
             })
             .unwrap();
-        load_state(&state).await.unwrap();
-        assert_eq!(
-            state.attempts.lock().unwrap()["attempt"].report().state,
-            "unknown"
-        );
+        state.attempts.lock().unwrap().insert("attempt".into(), attempt.clone());
         let mut events = state.events.subscribe();
         request_cancel(&state, "job", "attempt").await.unwrap();
         assert_eq!(
